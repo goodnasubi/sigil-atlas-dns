@@ -418,6 +418,26 @@ fn boundary(code: Int, edns: Option<Edns>, limit: Int) -> Int
   return 0;
 }
 
+// n 個の質問（互いに異なる 40 バイト前後の名前）を持つ応答（回答なし）。
+fn many_questions(n: Int) -> Message
+  intent "質問を n 個持つ応答を作る"
+  requires 0 <= n && n <= 99
+  ensures none
+  effects none
+{
+  let mut qs = List.new();
+  let mut i = 0;
+  while i < n {
+    let mut label = "q".as_bytes();
+    label.push(48 + i / 10);
+    label.push(48 + i % 10);
+    label.extend(&"xxxxxxxxxxxxxxxxxxxxxxxxxxxx.example.org".as_bytes());
+    qs.push(new_question(name(&label.to_string_utf8().unwrap_or("")), 1, 1));
+    i = i + 1;
+  }
+  return new_message(new_header(9, 33792), qs, List.new(), List.new(), List.new(), None);
+}
+
 fn tc_cases() -> Int
   intent "TC の試験（応答の大きさの境界）"
   requires none
@@ -459,6 +479,21 @@ fn tc_cases() -> Int
   }
   if cut.answers.len() != 0 || cut.authority.len() != 0 || cut.additional.len() != 0 || cut.questions.len() != 1 || cut.edns.is_none() {
     return 471;
+  }
+  // たくさんの質問を持つ応答（FORMERR は質問をすべて写す）は、質問を残しても収まらない。質問も外した 12 バイトの TC の応答にして、必ず上限に収める。
+  let many = many_questions(30);
+  let (many_size, many_cut) = fitted(&many, 512);
+  if !many_cut || many_size > 512 || many_size != 12 {
+    return 473;
+  }
+  let (many_size2, many_cut2) = fitted(&many_questions(40), 1232);
+  if !many_cut2 || many_size2 > 1232 {
+    return 474;
+  }
+  // 質問が少なければ、質問を残した TC の応答（12 + 質問）。
+  let (few_size, few_cut) = fitted(&txt_response(600, None), 512);
+  if !few_cut || few_size <= 12 || few_size > 512 {
+    return 475;
   }
   // 既に TC なら、もう一度足さない。
   if truncated(&cut).header.flags != cut.header.flags {

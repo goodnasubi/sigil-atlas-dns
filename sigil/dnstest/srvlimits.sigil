@@ -391,6 +391,115 @@ pub fn load_run() -> Int
   };
 }
 
+// 応答を読まない客: 60,000 バイトの応答になる問い合わせを 400 個まとめて送り（パイプライン）、あとは読まない。
+// サーバーの応答の書き込みは、送信の待ち行列と客の受信の待ち行列が埋まると止まる。書き込みにも期限（アイドル期限）があるので、
+// その接続は閉じられ、枠（同時接続は 1 に設定）が返って、次の接続の問い合わせに答えられる。
+fn slow_reader_client(port: Int) -> Int
+  intent "応答を読まない接続が、期限で閉じられて枠を返すことを確かめる"
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  match net.connect(&"127.0.0.1", port) {
+    Ok(a0) => {
+      let mut a = a0;
+      let mut wire = Bytes.new();
+      let mut i = 0;
+      while i < 400 {
+        wire.extend(&framed(&query_bytes(500 + i, &"huge.example.com", 16, 0 - 1)));
+        i = i + 1;
+      }
+      match a.write_all(&wire) {
+        Ok(u) => {}
+        Err(e) => {
+          return 1;
+        }
+      }
+      // 読まずに待つ（アイドル期限 300 ミリ秒より長く）。
+      task.sleep(3000);
+      // 枠が返っていれば、次の接続が受理されて答えられる（枠が 1 つなので、返っていなければ拒否される）。
+      match net.connect(&"127.0.0.1", port) {
+        Ok(b0) => {
+          let mut b = b0;
+          let q = query_bytes(2, &"web.example.com", 1, 0 - 1);
+          match b.write_all(&framed(&q)) {
+            Ok(u) => {}
+            Err(e) => {
+              return 2;
+            }
+          }
+          return match read_message(&mut b, 3000) {
+            Some(r) => match is_summary(&summarize(&r), 2, 0, true, false, 1, 0, 0) {
+              true => 0,
+              false => 3,
+            },
+            None => 4,
+          };
+        }
+        Err(e) => {
+          return 5;
+        }
+      }
+    }
+    Err(e) => {
+      return 6;
+    }
+  }
+}
+
+fn slow_reader_run() -> Int
+  intent "応答を読まない接続の試験"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  return task.scope(|s| {
+    match server_store() {
+      Ok(store) => {
+        let mut cfg = test_config();
+        cfg.tcp_max_conns = 1;
+        cfg.tcp_idle_ms = 300;
+        cfg.rrl_limit = 1000000;
+        let srv = server_new(&cfg, store);
+        match bind_tcp(&cfg) {
+          Ok(l) => {
+            let port = l.local_port();
+            let h = s.spawn(move || tcp_loop(&l, &srv, 2));
+            let r = slow_reader_client(port);
+            let accepted = h.join();
+            if r != 0 {
+              return 1400 + r;
+            }
+            if accepted != 2 {
+              return 1500 + accepted;
+            }
+            return 0;
+          }
+          Err(e) => {
+            return 998;
+          }
+        }
+      }
+      Err(e) => {
+        return 999;
+      }
+    }
+  });
+}
+
+// slow_reader_run を、時間の上限つきで実行する。
+pub fn slow_reader_case() -> Int
+  intent "応答を読まない接続の試験を時間の上限つきで実行する"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  return match task.timeout(30000, || slow_reader_run()) {
+    Some(r) => r,
+    None => 9000,
+  };
+}
+
 pub fn cap_run_256() -> Int
   intent "同時接続の上限（256・257）の試験"
   requires none
@@ -419,5 +528,9 @@ pub fn run() -> Int
   if a != 0 {
     return a;
   }
-  return load_run();
+  let b = load_run();
+  if b != 0 {
+    return b;
+  }
+  return slow_reader_case();
 }

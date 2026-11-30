@@ -358,9 +358,17 @@ fn serve_conn(c: &Conn)
                 let mut framed = Bytes.new();
                 framed.push_u16_be(out.byte_len());
                 framed.extend(&out);
-                match c.stream.write_all(&framed) {
-                  Ok(u) => {}
-                  Err(e) => {
+                // 応答の書き込みにも期限（アイドル期限と同じ長さ）をかける。相手が読まずに書き込みが止まる接続が、枠を持ち続けないように。
+                match task.timeout(idle_ms, || c.stream.write_all(&framed)) {
+                  Some(w) => {
+                    match w {
+                      Ok(u) => {}
+                      Err(e) => {
+                        done = true;
+                      }
+                    }
+                  }
+                  None => {
                     done = true;
                   }
                 }

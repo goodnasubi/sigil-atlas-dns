@@ -8,12 +8,16 @@ module dnstest.srvtest
   trust none
 
 use dns.addr.parse_cidr;
+use dns.encode.encode_message;
 use dns.server.bind_tcp;
 use dns.server.bind_udp;
 use dns.server.serve_with;
 use dns.server.server_new;
 use dns.server.tcp_loop;
 use dns.server.udp_loop;
+use dns.types.new_header;
+use dns.types.new_message;
+use dns.types.new_question;
 use dnstest.srvclient.framed;
 use dnstest.srvclient.is_summary;
 use dnstest.srvclient.query_bytes;
@@ -23,6 +27,7 @@ use dnstest.srvclient.summarize;
 use dnstest.srvclient.udp_ask;
 use dnstest.srvdata.server_store;
 use dnstest.srvdata.test_config;
+use dnstest.support.name;
 
 // 1 件の問い合わせの期待: （名前、種別、rcode、AA、回答の数、権威の数、追加の数）。
 fn udp_check(port: Int, id: Int, qname: &String, qtype: Int, rcode: Int, aa: Bool, an: Int, ns: Int, ar: Int) -> Int
@@ -1435,6 +1440,75 @@ fn config_run() -> Int
   }
 }
 
+// たくさんの質問を持つ問い合わせ（FORMERR は質問をすべて写すので、応答が上限を超えうる）にも、上限（512）に収まる TC の応答を返す。
+fn udp_many_client(port: Int) -> Int
+  intent "質問が多い問い合わせへの応答が、UDP の上限に収まることを確かめる"
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  let mut qs = List.new();
+  let mut i = 0;
+  while i < 30 {
+    let mut label = "q".as_bytes();
+    label.push(48 + i / 10);
+    label.push(48 + i % 10);
+    label.extend(&"xxxxxxxxxxxxxxxxxxxxxxxxxxxx.example.org".as_bytes());
+    qs.push(new_question(name(&label.to_string_utf8().unwrap_or("")), 1, 1));
+    i = i + 1;
+  }
+  let m = new_message(new_header(4321, 256), qs, List.new(), List.new(), List.new(), None);
+  let wire = encode_message(&m, false).unwrap_or(Bytes.new());
+  if wire.byte_len() <= 1000 {
+    return 1;
+  }
+  return match udp_ask(port, &wire, 2000) {
+    Some(r) => match is_summary(&summarize(&r), 4321, 1, false, true, 0, 0, 0) && r.byte_len() <= 512 {
+      true => 0,
+      false => 2,
+    },
+    None => 3,
+  };
+}
+
+fn udp_many_run() -> Int
+  intent "質問が多い UDP の問い合わせの試験"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  return task.scope(|s| {
+    match server_store() {
+      Ok(store) => {
+        let cfg = test_config();
+        let srv = server_new(&cfg, store);
+        match bind_udp(&cfg) {
+          Ok(sock) => {
+            let port = sock.local_port();
+            let mut owned = sock;
+            let h = s.spawn(move || udp_loop(&mut owned, &srv, 1));
+            let r = udp_many_client(port);
+            let handled = h.join();
+            if r != 0 {
+              return 1900 + r;
+            }
+            if handled != 1 {
+              return 1990;
+            }
+            return 0;
+          }
+          Err(e) => {
+            return 998;
+          }
+        }
+      }
+      Err(e) => {
+        return 999;
+      }
+    }
+  });
+}
+
 pub fn run() -> Int
   intent "サーバーの統合試験を実行し、0 か最初に落ちた番号を返す"
   requires none
@@ -1477,5 +1551,9 @@ pub fn run() -> Int
   if i != 0 {
     return i;
   }
-  return config_run();
+  let j = config_run();
+  if j != 0 {
+    return j;
+  }
+  return udp_many_run();
 }

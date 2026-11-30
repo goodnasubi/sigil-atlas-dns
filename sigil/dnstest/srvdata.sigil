@@ -73,6 +73,16 @@ pub fn server_text() -> String
   b.extend(&s255.as_bytes());
   b.extend(&"\"".as_bytes());
   b.push(10);
+  // 255 バイトの文字列 235 個（回答だけで 60,000 バイト強）。TCP の応答の書き込みが止まる試験（読まない客）に使う。
+  b.extend(&"huge TXT".as_bytes());
+  let mut k = 0;
+  while k < 235 {
+    b.extend(&" \"".as_bytes());
+    b.extend(&s255.as_bytes());
+    b.extend(&"\"".as_bytes());
+    k = k + 1;
+  }
+  b.push(10);
   return b.to_string_utf8().unwrap_or("");
 }
 
