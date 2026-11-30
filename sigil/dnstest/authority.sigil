@@ -482,7 +482,12 @@ fn delegation_cases(s: &Store) -> Int
   if r != 0 {
     return r;
   }
-  // 45: 起点自身の NS は委任ではなく、権威の答え（case 7 と同じ）。
+  // 45: CNAME の連鎖が委任に入ったとき: 権威のある CNAME を答えに含むので AA を保ち、委任の NS と glue を付ける。
+  r = std_case(47, &s, &"alias.example.com", 1, 0, true, l1(rcname(&"alias.example.com", 300, &"host.sub.example.com")), l2(rns(&sub, 300, &"ns.sub.example.com"), rns(&sub, 300, &"ns9.other.net")), l2(ra(&"ns.sub.example.com", 300, ip4(192, 0, 2, 77)), raaaa(&"ns.sub.example.com", 300, &"20010db8000000000000000000000077")));
+  if r != 0 {
+    return r;
+  }
+  // 起点自身の NS は委任ではなく、権威の答え（case 7 と同じ）。
   return 0;
 }
 

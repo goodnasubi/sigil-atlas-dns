@@ -59,6 +59,7 @@ pub fn example_text() -> String
   line(&mut b, &"*.wc CNAME web");
   line(&mut b, &"sub NS ns.sub");
   line(&mut b, &"sub NS ns9.other.net.");
+  line(&mut b, &"alias CNAME host.sub");
   line(&mut b, &"ns.sub A 192.0.2.77");
   line(&mut b, &"ns.sub AAAA 2001:db8::77");
   line(&mut b, &"deep.name.here A 192.0.2.1");

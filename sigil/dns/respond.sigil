@@ -286,7 +286,12 @@ fn lookup(z: &Zone, qname: &Bytes, qtype: Int, answers: &mut List<Record>, autho
     let cut = find_cut(&z, &cur);
     if cut >= 0 {
       push_referral(&z, cut, &mut authority, &mut additional);
-      outcome = 0;
+      // 委任の名前そのもの・その下への問い合わせは、権威がない参照応答（AA なし）。
+      // CNAME の連鎖をたどって委任に入った場合は、答えに権威のある CNAME を既に含むので AA を保つ。
+      outcome = match answers.len() > 0 {
+        true => 1,
+        false => 0,
+      };
       done = true;
     } else {
       // 名前の節。なければ、最も近い祖先の下のワイルドカード。

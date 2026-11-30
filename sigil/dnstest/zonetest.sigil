@@ -134,9 +134,9 @@ fn roundtrip_cases() -> Int
   ensures none
   effects none
 {
-  // 1: 試験ゾーン全体（50 レコード）の往復。2 回目の書き出しは 1 回目と同じ。
+  // 1: 試験ゾーン全体（51 レコード）の往復。2 回目の書き出しは 1 回目と同じ。
   let a = match export_twice(&example_text(), &example_origin(), 300) {
-    Ok((t1, t2, n)) => match t1 == t2 && n == 50 {
+    Ok((t1, t2, n)) => match t1 == t2 && n == 51 {
       true => 0,
       false => 1,
     },
