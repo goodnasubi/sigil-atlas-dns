@@ -511,6 +511,31 @@ fn integrity_cases() -> Int
   if r != 0 {
     return r;
   }
+  // RRset（同じ名前・同じ種別）の TTL は揃っていなければならない（22。RFC 2181 §5.2）。同じ値は通り、種別が違えば TTL も違ってよい。
+  r = err_case(228, &"a 30 A 1.2.3.4\na 300 A 1.2.3.5", 22, 0);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(229, &"a 30 A 1.2.3.4\na 300 A 1.2.3.4", 22, 0);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(230, &"@ NS x.\n@ 60 NS y.", 22, 0);
+  if r != 0 {
+    return r;
+  }
+  r = ok_case(231, &"a 300 A 1.2.3.4\na A 1.2.3.5", 2);
+  if r != 0 {
+    return r;
+  }
+  r = ok_case(232, &"a 30 A 1.2.3.4\na 300 TXT \"x\"", 2);
+  if r != 0 {
+    return r;
+  }
+  r = ok_case(233, &"a 30 A 1.2.3.4\na 30 A 1.2.3.5\na 30 A 1.2.3.4", 2);
+  if r != 0 {
+    return r;
+  }
   // 名前の長さ: ラベル 63 バイトは通り、64 バイトは拒否（7）。名前 255 バイト（ワイヤー形式）は通り、256 バイトは拒否（6）。
   r = ok_case(214, &named(63, 0, 0, 0), 1);
   if r != 0 {

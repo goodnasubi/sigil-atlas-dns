@@ -59,6 +59,8 @@ pub enum ZoneError {
   KindMismatch,
   // 起点に NS がないゾーンはストアに入れられない。
   MissingNs,
+  // 同じ名前・同じ種別のレコード（RRset）で TTL が食い違う（RFC 2181 §5.2）。
+  TtlConflict,
 }
 
 // 公開ゾーンと内部ゾーン（決定 4）。内部ゾーンは予約済みの最上位ラベル `.internal` の下にだけ置け、公開ゾーンは置けない。
@@ -71,7 +73,7 @@ pub enum ZoneKind {
 pub fn zone_error_code(e: &ZoneError) -> Int
   intent "失敗の種類ごとに固有の番号を返す"
   requires none
-  ensures 1 <= result && result <= 21
+  ensures 1 <= result && result <= 22
   effects none
 {
   return match e {
@@ -96,6 +98,7 @@ pub fn zone_error_code(e: &ZoneError) -> Int
     ZoneError.BadClass(n) => 19,
     ZoneError.KindMismatch => 20,
     ZoneError.MissingNs => 21,
+    ZoneError.TtlConflict => 22,
   };
 }
 
@@ -500,14 +503,15 @@ fn canon(rd: &RData) -> RData
 }
 
 // 既にある節のレコードと、足すレコードの関係。
-// 戻り値は 0（問題なし）、1（完全に同じレコードが既にある）、2（CNAME の衝突）、3（SOA が既に別の値である）、4（委任の名前の衝突）。
-fn node_relation(n: &Node, rtype: Int, bytes: &Bytes, at_apex: Bool) -> Int
+// 戻り値は 0（問題なし）、1（完全に同じレコードが既にある）、2（CNAME の衝突）、3（SOA が既に別の値である）、4（委任の名前の衝突）、5（同じ種別のレコードと TTL が違う）。
+fn node_relation(n: &Node, rtype: Int, ttl: Int, bytes: &Bytes, at_apex: Bool) -> Int
   intent "節にある既存のレコードと、足すレコードの関係を調べる"
   requires none
-  ensures 0 <= result && result <= 4
+  ensures 0 <= result && result <= 5
   effects none
 {
   let mut dup = false;
+  let mut ttl_conflict = false;
   let mut cname = false;
   let mut soa = false;
   let mut ns = false;
@@ -517,6 +521,9 @@ fn node_relation(n: &Node, rtype: Int, bytes: &Bytes, at_apex: Bool) -> Int
       Some(r) => {
         let t = rdata_type(&r.rdata);
         if t == rtype {
+          if r.ttl != ttl {
+            ttl_conflict = true;
+          }
           let same = match rdata_bytes(&canon(&r.rdata)) {
             Ok(rb) => rb == bytes,
             Err(e) => false,
@@ -543,6 +550,9 @@ fn node_relation(n: &Node, rtype: Int, bytes: &Bytes, at_apex: Bool) -> Int
       None => {}
     }
     k = k + 1;
+  }
+  if ttl_conflict {
+    return 5;
   }
   if dup {
     return 1;
@@ -590,7 +600,7 @@ pub fn zone_add(z: &mut Zone, owner: &Bytes, ttl: Int, rdata: RData) -> Result<I
   if idx >= 0 {
     match z.nodes.get(idx) {
       Some(n) => {
-        rel = node_relation(&n, rtype, &bytes, at_apex);
+        rel = node_relation(&n, rtype, ttl, &bytes, at_apex);
       }
       None => {}
     }
@@ -606,6 +616,9 @@ pub fn zone_add(z: &mut Zone, owner: &Bytes, ttl: Int, rdata: RData) -> Result<I
   }
   if rel == 4 {
     return Err(ZoneError.NsConflict);
+  }
+  if rel == 5 {
+    return Err(ZoneError.TtlConflict);
   }
   if z.record_count >= 10000 {
     return Err(ZoneError.TooManyRecords);
