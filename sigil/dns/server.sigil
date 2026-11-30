@@ -1,0 +1,520 @@
+// UDP・TCP のサーバー（ADR 0073 決定 2・4・6・7 第 3 段）。
+// 受信したメッセージを、第 2 段の権威応答（dns.respond）に結び、UDP は大きさの制限と TC（dns.fit）、TCP は 2 バイトの長さ前置きで返す。
+// 濫用への備え（決定 6）: 接続元ごとの応答のレート制限（dns.rrl。UDP と TCP の両方、超過は応答を破棄）、
+// TCP の同時接続数の上限（既定 256。超えた接続は受け付けたあとすぐ閉じる）とアイドル期限（既定 10 秒。最後の受信から測る）。
+// 内部ゾーンは、接続元が許可リスト（dns.addr。既定はループバックだけ）に入るときだけ答える。
+// 待ち受けのポートは設定で指定する（0 なら空いている番号）。53 番は特権ポートなので、既定は非特権の高位ポートで待ち受け、
+// 起動側（orchestra または運用手順）が 53 番へ転送する（決定 2）。
+
+module dns.server
+  targets server
+  trust none
+
+use dns.addr.Cidr;
+use dns.addr.allowed;
+use dns.addr.default_allowlist;
+use dns.decode.decode_message;
+use dns.encode.encode_message;
+use dns.fit.fit_udp;
+use dns.fit.udp_limit;
+use dns.idle.idle_remaining_ms;
+use dns.respond.respond;
+use dns.rrl.Rrl;
+use dns.rrl.rrl_allow;
+use dns.rrl.rrl_new;
+use dns.types.Message;
+use dns.types.new_header;
+use dns.types.new_message;
+use dns.zone.Store;
+
+pub struct ServerConfig {
+  // UDP・TCP を待ち受けるアドレス（IPv4 の数値表記。TCP は IPv6 も可）と、ポート（0 なら空いている番号）。
+  udp_host: String,
+  udp_port: Int,
+  tcp_host: String,
+  tcp_port: Int,
+  // UDP の受信の上限（1 データグラムの最大のバイト数。これを超えるデータグラムは破棄する）。1〜65,507。
+  udp_max: Int,
+  // RRL: 窓あたりの応答数・窓の長さ（ナノ秒）・状態表の上限。
+  rrl_limit: Int,
+  rrl_window_ns: Int,
+  rrl_cap: Int,
+  // TCP: 同時接続数の上限（1〜4,096）とアイドル期限（ミリ秒）。
+  tcp_max_conns: Int,
+  tcp_idle_ms: Int,
+  // 内部ゾーンへの問い合わせを受け付ける接続元（CIDR の並び）。
+  allow: List<Cidr>,
+}
+
+// 既定の設定: 127.0.0.1 の高位ポート 5300（UDP・TCP）・UDP の受信上限 65,507・RRL は毎秒 20 応答・状態表 10,000 件・
+// TCP は同時 256 接続・アイドル 10 秒・内部ゾーンの許可リストはループバックだけ。
+pub fn default_config() -> ServerConfig
+  intent "既定のサーバー設定を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return ServerConfig { udp_host: "127.0.0.1", udp_port: 5300, tcp_host: "127.0.0.1", tcp_port: 5300, udp_max: 65507, rrl_limit: 20, rrl_window_ns: 1000000000, rrl_cap: 10000, tcp_max_conns: 256, tcp_idle_ms: 10000, allow: default_allowlist() };
+}
+
+// 待ち受けのタスクが共有する状態（ゾーンのストアと RRL の状態は Lock で共有し、写しは同じ実体を指す）。
+pub struct Server {
+  store: Lock<Store>,
+  rrl: Lock<Rrl>,
+  allow: List<Cidr>,
+  udp_max: Int,
+  tcp_idle_ms: Int,
+  tcp_max_conns: Int,
+}
+
+pub fn server_new(cfg: &ServerConfig, store: Store) -> Server
+  intent "設定とゾーンのストアから、待ち受けのタスクが共有する状態を作る"
+  requires none
+  ensures none
+  effects none
+{
+  return Server { store: Lock.new(store), rrl: Lock.new(rrl_new(cfg.rrl_limit, cfg.rrl_window_ns, cfg.rrl_cap)), allow: cfg.allow.clone(), udp_max: cfg.udp_max, tcp_idle_ms: cfg.tcp_idle_ms, tcp_max_conns: cfg.tcp_max_conns };
+}
+
+// 設定の範囲を検査する。正しければ true。
+pub fn config_ok(cfg: &ServerConfig) -> Bool
+  intent "設定の値が範囲内か"
+  requires none
+  ensures none
+  effects none
+{
+  return cfg.udp_port >= 0 && cfg.udp_port <= 65535 && cfg.tcp_port >= 0 && cfg.tcp_port <= 65535 && cfg.udp_max >= 1 && cfg.udp_max <= 65507 && cfg.rrl_limit >= 1 && cfg.rrl_window_ns >= 1 && cfg.rrl_cap >= 1 && cfg.tcp_max_conns >= 1 && cfg.tcp_max_conns <= 4096 && cfg.tcp_idle_ms >= 1;
+}
+
+// 応答する値打ちがあるか: 空のデータグラムと、送信元ポートが 0 のデータグラムには応答しない（応答の送信先のポートは 1〜65,535）。
+pub fn answerable(len: Int, port: Int) -> Bool
+  intent "データグラムに応答できるか（空でなく、送信元ポートが 1〜65,535）"
+  requires none
+  ensures none
+  effects none
+{
+  return len > 0 && port >= 1 && port <= 65535;
+}
+
+// 1 件の問い合わせへの答え。reply が None なら応答しない（破棄）。limit は UDP で使える大きさ、close は応答のあとに接続を閉じるか（TCP）。
+struct Answer {
+  reply: Option<Message>,
+  limit: Int,
+  close: Bool,
+}
+
+fn u16_at(b: &Bytes, p: Int) -> Int
+  intent "2 バイトのビッグエンディアン（足りなければ 0）"
+  requires 0 <= p
+  ensures none
+  effects none
+{
+  return b.get(p).unwrap_or(0) * 256 + b.get(p + 1).unwrap_or(0);
+}
+
+fn drop_answer() -> Answer
+  intent "応答しない答え"
+  requires none
+  ensures none
+  effects none
+{
+  return Answer { reply: None, limit: 512, close: false };
+}
+
+// 質問を持たない、rcode だけの応答（ID・OPCODE・RD は問い合わせから写す）。
+fn bare_reply(id: Int, qflags: Int, rcode: Int) -> Message
+  intent "rcode だけを持つ応答を作る"
+  requires 0 <= rcode && rcode <= 15
+  ensures none
+  effects none
+{
+  let opcode = qflags / 2048 % 16;
+  let rd = qflags / 256 % 2;
+  return new_message(new_header(id, 32768 + opcode * 2048 + rd * 256 + rcode), List.new(), List.new(), List.new(), List.new(), None);
+}
+
+// 問い合わせ（のバイト列）に答える。短すぎる（ヘッダーに満たない）もの・応答（QR 付き）・レート制限の超過は破棄する。
+// 復号できないが ID が読めるものは FORMERR。zone の転送（AXFR・IXFR）は、応答（REFUSED）のあとに接続を閉じる。
+fn answer(srv: &Server, data: &Bytes, host: &String, now: Int) -> Answer
+  intent "受信したメッセージに答える。破棄・FORMERR・権威応答のどれか"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  if data.byte_len() < 12 {
+    return drop_answer();
+  }
+  let qflags = u16_at(&data, 2);
+  if qflags / 32768 % 2 == 1 {
+    return drop_answer();
+  }
+  // レート制限は、応答を出す前に、接続元ごとに数える。
+  let mut pass = true;
+  match srv.rrl.acquire() {
+    Ok(guard) => {
+      let mut g = guard;
+      pass = rrl_allow(g.get_mut(), &host, now);
+    }
+    Err(e) => {}
+  }
+  if !pass {
+    return drop_answer();
+  }
+  let id = u16_at(&data, 0);
+  match decode_message(&data) {
+    Err(e) => {
+      return Answer { reply: Some(bare_reply(id, qflags, 1)), limit: 512, close: false };
+    }
+    Ok(q) => {
+      let internal_ok = allowed(&srv.allow, &host);
+      let mut reply = bare_reply(id, qflags, 2);
+      match srv.store.acquire() {
+        Ok(guard) => {
+          reply = respond(guard.get(), &q, internal_ok);
+        }
+        Err(e) => {}
+      }
+      let transfer = match q.questions.get(0) {
+        Some(question) => question.qtype == 251 || question.qtype == 252,
+        None => false,
+      };
+      return Answer { reply: Some(reply), limit: udp_limit(&q.edns), close: transfer };
+    }
+  }
+}
+
+// UDP で送るバイト列（空なら送らない）。大きさに収まらなければ TC。符号化に失敗したら SERVFAIL。
+fn udp_bytes(a: &Answer) -> Bytes
+  intent "UDP で送る応答のバイト列を作る"
+  requires none
+  ensures none
+  effects none
+{
+  return match a.reply {
+    None => Bytes.new(),
+    Some(m) => match fit_udp(&m, a.limit) {
+      Ok((b, cut)) => b,
+      Err(e) => servfail_bytes(m.header.id, m.header.flags),
+    },
+  };
+}
+
+// TCP で送るバイト列（空なら送らない）。符号化に失敗したら SERVFAIL。
+fn tcp_bytes(a: &Answer) -> Bytes
+  intent "TCP で送る応答のバイト列（長さ前置きなし）を作る"
+  requires none
+  ensures none
+  effects none
+{
+  return match a.reply {
+    None => Bytes.new(),
+    Some(m) => match encode_message(&m, true) {
+      Ok(b) => b,
+      Err(e) => servfail_bytes(m.header.id, m.header.flags),
+    },
+  };
+}
+
+fn servfail_bytes(id: Int, flags: Int) -> Bytes
+  intent "SERVFAIL だけの応答のバイト列を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let m = bare_reply(id, flags, 2);
+  return encode_message(&m, false).unwrap_or(Bytes.new());
+}
+
+// UDP のループ。budget 個のデータグラム（破棄・受信上限超過を含む）を処理して戻る。budget が負なら止まらない。
+// 戻り値は処理した数。受信上限を超えたデータグラムは、全体を読み捨てて次へ進む。
+pub fn udp_loop(sock: &mut UdpSocket, srv: &Server, budget: Int) -> Int
+  intent "UDP のデータグラムを受けて応答する。budget 個で戻る（負なら続ける）"
+  requires none
+  ensures none
+  effects clock, net.server, task.share, task.suspend
+{
+  let mut handled = 0;
+  let mut fails = 0;
+  while (budget < 0 || handled < budget) && fails < 1000 {
+    match sock.recv_from(srv.udp_max) {
+      Ok((data, host, port)) => {
+        fails = 0;
+        handled = handled + 1;
+        if answerable(data.byte_len(), port) {
+          let now = clock.monotonic_nanos().unwrap_or(0);
+          let out = udp_bytes(&answer(&srv, &data, &host, now));
+          if out.byte_len() > 0 {
+            match sock.send_to(&out, &host, port) {
+              Ok(u) => {}
+              Err(e) => {}
+            }
+          }
+        }
+      }
+      Err(e) => {
+        match e {
+          UdpReceiveError.DatagramTooLarge => {
+            handled = handled + 1;
+          }
+          UdpReceiveError.Closed => {
+            fails = 1000;
+          }
+          _ => {
+            fails = fails + 1;
+          }
+        }
+      }
+    }
+  }
+  return handled;
+}
+
+// TCP の読み取りの終わり方。
+enum ReadEnd {
+  // 相手が閉じた（途中でもよい）。
+  Eof,
+  // アイドル期限を超えた。
+  Idle,
+  // 読み取りの失敗。
+  Failed,
+}
+
+// 1 つの接続: 接続（stream）・同時接続数の枠（permit。接続が終わると返る）・接続元・共有の状態。
+struct Conn {
+  stream: TcpStream,
+  permit: CapacityPermit,
+  host: String,
+  srv: Server,
+}
+
+// ちょうど n バイトを読む。last は最後の受信の時刻（ナノ秒）で、受信のたびに更新する。アイドル期限は最後の受信から測る。
+fn read_exact(st: &TcpStream, n: Int, last: &mut Int, idle_ms: Int) -> Result<Bytes, ReadEnd>
+  intent "TCP の接続から、アイドル期限の範囲で、ちょうど n バイトを読む"
+  requires 0 <= n && n <= 65535 && 1 <= idle_ms
+  ensures none
+  effects clock, net.server, task.spawn, task.suspend
+{
+  let idle_ns = idle_ms * 1000000;
+  let mut out = Bytes.new();
+  while out.byte_len() < n {
+    let now = clock.monotonic_nanos().unwrap_or(0);
+    let left = idle_remaining_ms(last, now, idle_ns);
+    // 期限ちょうどまでは維持する（1 ミリ秒だけ待つ）。期限を超えていれば切る。
+    let wait = match left < 1 {
+      true => 1,
+      false => left,
+    };
+    if now - last > idle_ns {
+      return Err(ReadEnd.Idle);
+    }
+    let want = n - out.byte_len();
+    match task.timeout(wait, || st.read(want)) {
+      Some(r) => {
+        match r {
+          Ok(chunk) => {
+            if chunk.byte_len() == 0 {
+              return Err(ReadEnd.Eof);
+            }
+            out.extend(&chunk);
+            last = clock.monotonic_nanos().unwrap_or(now);
+          }
+          Err(e) => {
+            return Err(ReadEnd.Failed);
+          }
+        }
+      }
+      None => {
+        return Err(ReadEnd.Idle);
+      }
+    }
+  }
+  return Ok(out);
+}
+
+// 1 つの接続を処理する。長さ前置き（2 バイト）と本体を読み、応答を長さ前置きつきで返す。1 つの接続に複数のメッセージが続いてよい。
+// 接続を閉じる場合: 長さが 12 バイト（ヘッダー）未満（0 を含む）・相手が閉じた・アイドル期限・読み書きの失敗・ゾーン転送（応答のあと）。
+fn serve_conn(c: &Conn)
+  intent "TCP の接続を処理する。長さ前置きの読み取り・応答・アイドル期限・不正な長さでの切断"
+  requires none
+  ensures none
+  effects clock, net.server, task
+{
+  let idle_ms = c.srv.tcp_idle_ms;
+  let mut last = clock.monotonic_nanos().unwrap_or(0);
+  let mut done = false;
+  while !done {
+    match read_exact(&c.stream, 2, &mut last, idle_ms) {
+      Ok(prefix) => {
+        let len = u16_at(&prefix, 0);
+        if len < 12 {
+          done = true;
+        } else {
+          match read_exact(&c.stream, len, &mut last, idle_ms) {
+            Ok(body) => {
+              let now = clock.monotonic_nanos().unwrap_or(0);
+              let a = answer(&c.srv, &body, &c.host, now);
+              let out = tcp_bytes(&a);
+              if out.byte_len() > 0 {
+                let mut framed = Bytes.new();
+                framed.push_u16_be(out.byte_len());
+                framed.extend(&out);
+                match c.stream.write_all(&framed) {
+                  Ok(u) => {}
+                  Err(e) => {
+                    done = true;
+                  }
+                }
+              }
+              if a.close {
+                done = true;
+              }
+            }
+            Err(e) => {
+              done = true;
+            }
+          }
+        }
+      }
+      Err(e) => {
+        done = true;
+      }
+    }
+  }
+  match c.stream.shutdown() {
+    Ok(u) => {}
+    Err(e) => {}
+  }
+}
+
+// 異常停止した接続の後始末。接続と枠は値の破棄で閉じる・返る。
+fn abort_conn(c: Conn)
+  intent "異常停止した接続の後始末（値の破棄で閉じる）"
+  requires none
+  ensures none
+  effects none
+{}
+
+// TCP の受け付けのループ。budget 個の接続（上限で拒否したものを含む）を受け付けて戻る（負なら続ける）。
+// 同時接続が上限（tcp_max_conns）に達しているときは、受け付けた接続をすぐ閉じる。受け付けた接続は、それぞれ別のルートで処理する。
+// 戻ったあと、処理中の接続がすべて終わるのを待つ（アイドル期限か相手の切断で終わる）。戻り値は受け付けた数、設定が不正なら -1。
+pub fn tcp_loop(l: &TcpListener, srv: &Server, budget: Int) -> Int
+  intent "TCP の接続を受け付け、上限を超える接続は閉じ、それ以外は別のルートで処理する"
+  requires none
+  ensures none
+  effects clock, net.server, task
+{
+  return match Capacity.new(srv.tcp_max_conns) {
+    Some(cap) => accept_loop(&l, &srv, budget, &cap),
+    None => 0 - 1,
+  };
+}
+
+fn accept_loop(l: &TcpListener, srv: &Server, budget: Int, cap: &Capacity) -> Int
+  intent "受け付けのループ（枠 cap で同時接続数を守る）"
+  requires none
+  ensures none
+  effects clock, net.server, task
+{
+  return task.roots(4096, |g| {
+    let mut accepted = 0;
+    let mut fails = 0;
+    while (budget < 0 || accepted < budget) && fails < 1000 {
+      let slot = g.reserve();
+      match l.accept() {
+        Ok(st) => {
+          fails = 0;
+          accepted = accepted + 1;
+          match cap.try_acquire() {
+            Some(permit) => {
+              let host = match st.peer_addr() {
+                Ok((h, p)) => h,
+                Err(e) => "",
+              };
+              slot.start(Conn { stream: st, permit: permit, host: host, srv: srv.clone() }, move |c| {
+                serve_conn(&c);
+              }, move |c| {
+                abort_conn(c);
+              });
+            }
+            None => {}
+          }
+        }
+        Err(e) => {
+          fails = fails + 1;
+        }
+      }
+    }
+    return accepted;
+  });
+}
+
+// 設定どおりに UDP のソケットを開く（ポート 0 なら空いている番号）。
+pub fn bind_udp(cfg: &ServerConfig) -> Result<UdpSocket, NetError>
+  intent "設定の UDP のアドレスとポートで待ち受けのソケットを開く"
+  requires none
+  ensures none
+  effects net.server
+{
+  return net.udp_bind(&cfg.udp_host, cfg.udp_port);
+}
+
+// 設定どおりに TCP の待ち受けを始める（ポート 0 なら空いている番号）。
+pub fn bind_tcp(cfg: &ServerConfig) -> Result<TcpListener, NetError>
+  intent "設定の TCP のアドレスとポートで待ち受けを始める"
+  requires none
+  ensures none
+  effects net.server
+{
+  return net.listen(&cfg.tcp_host, cfg.tcp_port, 1024);
+}
+
+// 設定どおりに UDP・TCP の両方を待ち受け、応答する。待ち受けのポートが決まったら、UDP・TCP の順に ready へ送る。
+// udp_budget・tcp_budget は処理する数（負なら止まらない）。両方が終わると戻る。設定が不正なら -1、待ち受けに失敗したら -2。
+pub fn serve_with(cfg: &ServerConfig, store: &Store, udp_budget: Int, tcp_budget: Int, ready: &Sender<Int>) -> Int
+  intent "設定どおりに UDP・TCP を待ち受けて応答する"
+  requires none
+  ensures none
+  effects clock, net.server, task
+{
+  if !config_ok(&cfg) {
+    return 0 - 1;
+  }
+  let srv = server_new(&cfg, store.clone());
+  return task.scope(|s| {
+    match bind_udp(&cfg) {
+      Ok(sock) => {
+        match bind_tcp(&cfg) {
+          Ok(l) => {
+            ready.send(sock.local_port());
+            ready.send(l.local_port());
+            let su = srv.clone();
+            let st = srv.clone();
+            let mut owned = sock;
+            let hu = s.spawn(move || udp_loop(&mut owned, &su, udp_budget));
+            let ht = s.spawn(move || tcp_loop(&l, &st, tcp_budget));
+            let a = hu.join();
+            let b = ht.join();
+            return a + b;
+          }
+          Err(e) => {
+            return 0 - 2;
+          }
+        }
+      }
+      Err(e) => {
+        return 0 - 2;
+      }
+    }
+  });
+}
+
+// 設定どおりに UDP・TCP の両方を待ち受け、止まらずに応答し続ける。戻るのは、設定が不正（-1）・待ち受けに失敗（-2）のときだけ。
+pub fn serve(cfg: &ServerConfig, store: &Store) -> Int
+  intent "設定どおりに UDP・TCP を待ち受け、応答し続ける"
+  requires none
+  ensures none
+  effects clock, net.server, task
+{
+  let (tx, rx) = task.channel();
+  return serve_with(&cfg, &store, 0 - 1, 0 - 1, &tx);
+}

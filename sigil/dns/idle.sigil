@@ -1,0 +1,31 @@
+// TCP のアイドル期限（ADR 0073 決定 6・決定 7 第 3 段）。
+// 「アイドル」は最後の受信から測る。最後の受信から idle_ns ちょうどまでは維持し、それを超えたら切る。
+// 時刻（単調時計のナノ秒）は引数で受け取る。判定は注入した時刻で決定的に試験できる。
+
+module dns.idle
+  targets server
+  trust none
+
+// 最後の受信（last）から now までの経過が、アイドル期限（idle_ns）を超えたか。ちょうど idle_ns までは超えていない。
+pub fn idle_expired(last: Int, now: Int, idle_ns: Int) -> Bool
+  intent "最後の受信からの経過がアイドル期限を超えたかを返す"
+  requires 0 <= idle_ns
+  ensures none
+  effects none
+{
+  return now - last > idle_ns;
+}
+
+// 次の読み取りを待ってよい残りのミリ秒（切り上げ。期限を超えていれば 0）。task.timeout に渡す値に使う。
+pub fn idle_remaining_ms(last: Int, now: Int, idle_ns: Int) -> Int
+  intent "アイドル期限までの残りのミリ秒（切り上げ）を返す。期限を超えていれば 0"
+  requires 0 <= idle_ns
+  ensures 0 <= result
+  effects none
+{
+  let left = idle_ns - (now - last);
+  if left < 0 {
+    return 0;
+  }
+  return (left + 999999) / 1000000;
+}

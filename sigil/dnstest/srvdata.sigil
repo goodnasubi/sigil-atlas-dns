@@ -1,0 +1,114 @@
+// サーバーの統合試験で使うゾーン（ADR 0073 決定 7 第 3 段）。公開ゾーン example.com と、内部ゾーン sigil.internal（zonedata の内部ゾーン）。
+
+module dnstest.srvdata
+  targets server
+  trust none
+
+use dns.name.from_dotted;
+use dns.server.ServerConfig;
+use dns.server.default_config;
+use dns.zone.Store;
+use dns.zone.ZoneError;
+use dns.zone.ZoneKind;
+use dns.zone.store_add_zone;
+use dns.zone.store_new;
+use dns.zonefile.import_zone;
+use dnstest.zonedata.internal_origin;
+use dnstest.zonedata.internal_text;
+
+fn line(out: &mut Bytes, s: &String)
+  intent "1 行を足す"
+  requires none
+  ensures none
+  effects none
+{
+  out.extend(&s.as_bytes());
+  out.push(10);
+}
+
+fn x_string(n: Int) -> String
+  intent "n 個の x の文字列"
+  requires 0 <= n && n <= 255
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  let mut i = 0;
+  while i < n {
+    b.push(120);
+    i = i + 1;
+  }
+  return b.to_string_utf8().unwrap_or("");
+}
+
+pub fn server_text() -> String
+  intent "サーバーの統合試験用の example.com のゾーンファイルを返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  line(&mut b, &"$ORIGIN example.com.");
+  line(&mut b, &"$TTL 300");
+  line(&mut b, &"@ 3600 SOA ns1 hostmaster 1 7200 900 1209600 300");
+  line(&mut b, &"@ NS ns1");
+  line(&mut b, &"ns1 A 192.0.2.53");
+  line(&mut b, &"www CNAME web");
+  line(&mut b, &"web A 192.0.2.10");
+  line(&mut b, &"a CNAME b");
+  line(&mut b, &"b CNAME c");
+  line(&mut b, &"c CNAME web");
+  line(&mut b, &"*.wild A 192.0.2.99");
+  line(&mut b, &"sub NS ns.sub");
+  line(&mut b, &"sub NS ns9.other.net.");
+  line(&mut b, &"ns.sub A 192.0.2.77");
+  line(&mut b, &"ns.sub AAAA 2001:db8::77");
+  // 3 つの 255 バイトの文字列（回答だけで 770 バイト弱）。EDNS0 なし（上限 512）では収まらず、EDNS0 で 1,232 を名乗れば収まる。
+  let s255 = x_string(255);
+  b.extend(&"big TXT \"".as_bytes());
+  b.extend(&s255.as_bytes());
+  b.extend(&"\" \"".as_bytes());
+  b.extend(&s255.as_bytes());
+  b.extend(&"\" \"".as_bytes());
+  b.extend(&s255.as_bytes());
+  b.extend(&"\"".as_bytes());
+  b.push(10);
+  return b.to_string_utf8().unwrap_or("");
+}
+
+pub fn example_origin_name() -> Bytes
+  intent "example.com の名前"
+  requires none
+  ensures none
+  effects none
+{
+  return from_dotted(&"example.com").unwrap_or(Bytes.new());
+}
+
+// 公開ゾーン（example.com）と内部ゾーン（sigil.internal）を持つストア。
+pub fn server_store() -> Result<Store, ZoneError>
+  intent "サーバーの統合試験用のストアを作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut s = store_new();
+  let z1 = import_zone(&server_text(), &example_origin_name(), ZoneKind.Public, None)?;
+  store_add_zone(&mut s, z1)?;
+  let z2 = import_zone(&internal_text(), &internal_origin(), ZoneKind.Internal, None)?;
+  store_add_zone(&mut s, z2)?;
+  return Ok(s);
+}
+
+// 統合試験用の設定: 127.0.0.1 の空いているポート（0）で UDP・TCP を待ち受ける。
+pub fn test_config() -> ServerConfig
+  intent "統合試験用のサーバー設定（空いているポート）を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut c = default_config();
+  c.udp_port = 0;
+  c.tcp_port = 0;
+  return c;
+}

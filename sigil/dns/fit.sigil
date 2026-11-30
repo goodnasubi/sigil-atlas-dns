@@ -1,0 +1,66 @@
+// UDP の応答の大きさの制限と TC（ADR 0073 決定 2・決定 7 第 3 段）。
+// UDP の応答は、要求の EDNS0 が示す大きさ（512 未満は 512 として扱う。RFC 6891 §6.2.3）と 1,232 バイトの小さい方に収める。
+// EDNS0 の要求がなければ 512 バイト。収まらなければ、回答・権威・追加のレコードを外して TC ビットを立て、
+// クライアントに TCP での再問い合わせを促す（質問と、EDNS0 があれば OPT は残す）。
+// 大きさの比べ方: 応答の符号化（名前の圧縮あり）が limit バイト以下なら、そのまま返す。limit + 1 バイトなら TC。
+
+module dns.fit
+  targets server
+  trust none
+
+use dns.encode.encode_message;
+use dns.types.Edns;
+use dns.types.Message;
+use dns.types.WireError;
+use dns.types.new_header;
+use dns.types.new_message;
+
+// 応答に使ってよい UDP の大きさ。
+pub fn udp_limit(edns: &Option<Edns>) -> Int
+  intent "要求の EDNS0 から、UDP の応答に使ってよい大きさを返す"
+  requires none
+  ensures 512 <= result && result <= 1232
+  effects none
+{
+  return match edns {
+    Some(e) => match e.udp_size < 512 {
+      true => 512,
+      false => match e.udp_size > 1232 {
+        true => 1232,
+        false => e.udp_size,
+      },
+    },
+    None => 512,
+  };
+}
+
+// TC を立て、レコードを外した応答。質問と EDNS0 の OPT は残す。
+pub fn truncated(resp: &Message) -> Message
+  intent "TC ビットを立て、回答・権威・追加のレコードを外した応答を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let flags = resp.header.flags;
+  let with_tc = match flags / 512 % 2 == 1 {
+    true => flags,
+    false => flags + 512,
+  };
+  return new_message(new_header(resp.header.id, with_tc), resp.questions.clone(), List.new(), List.new(), List.new(), resp.edns.clone());
+}
+
+// UDP で送るバイト列。limit に収まればそのまま、収まらなければ TC の応答。戻り値は（バイト列、切り詰めたか）。
+pub fn fit_udp(resp: &Message, limit: Int) -> Result<(Bytes, Bool), WireError>
+  intent "応答を UDP の大きさ limit に収める。収まらなければ TC の応答にする"
+  requires 1 <= limit
+  ensures none
+  effects none
+{
+  let full = encode_message(&resp, true)?;
+  if full.byte_len() <= limit {
+    return Ok((full, false));
+  }
+  let cut = truncated(&resp);
+  let small = encode_message(&cut, true)?;
+  return Ok((small, true));
+}

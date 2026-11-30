@@ -1,0 +1,598 @@
+// 第 3 段の、入出力を持たない判定の試験（ADR 0073 決定 7 第 3 段の完了条件）。
+// 接続元の解釈と許可リスト・RRL（注入した時刻で窓・追い出しを決定的に試験する）・UDP の大きさと TC・TCP のアイドル期限。
+// `run` は 0 か、最初に落ちた番号を返す。
+
+module dnstest.netlogic
+  targets server
+  trust none
+
+use dns.addr.allowed;
+use dns.addr.cidr_contains;
+use dns.addr.default_allowlist;
+use dns.addr.parse_cidr;
+use dns.addr.parse_ip;
+use dns.fit.fit_udp;
+use dns.fit.truncated;
+use dns.fit.udp_limit;
+use dns.idle.idle_expired;
+use dns.idle.idle_remaining_ms;
+use dns.rrl.rrl_allow;
+use dns.rrl.rrl_default;
+use dns.rrl.rrl_new;
+use dns.rrl.rrl_size;
+use dns.server.answerable;
+use dns.server.config_ok;
+use dns.server.default_config;
+use dns.types.Edns;
+use dns.types.Message;
+use dns.types.RData;
+use dns.types.new_edns;
+use dns.types.new_header;
+use dns.types.new_message;
+use dns.types.new_question;
+use dns.types.new_record;
+use dnstest.support.name;
+
+fn ip_len(t: &String) -> Int
+  intent "アドレスを読んだ長さ（4 か 16）。読めなければ 0"
+  requires none
+  ensures none
+  effects none
+{
+  return match parse_ip(&t) {
+    Some(b) => b.byte_len(),
+    None => 0,
+  };
+}
+
+fn in_cidr(c: &String, ip: &String) -> Int
+  intent "CIDR にアドレスが入れば 1、入らなければ 0、CIDR かアドレスが読めなければ -1"
+  requires none
+  ensures none
+  effects none
+{
+  let addr = parse_ip(&ip);
+  if addr.is_none() {
+    return 0 - 1;
+  }
+  let bytes = addr.unwrap_or(Bytes.new());
+  return match parse_cidr(&c) {
+    Some(cc) => match cidr_contains(&cc, &bytes) {
+      true => 1,
+      false => 0,
+    },
+    None => 0 - 1,
+  };
+}
+
+fn addr_cases() -> Int
+  intent "アドレスの解釈・CIDR・許可リストの試験"
+  requires none
+  ensures none
+  effects none
+{
+  // IPv4・IPv6 の解釈。
+  if ip_len(&"127.0.0.1") != 4 || ip_len(&"0.0.0.0") != 4 || ip_len(&"255.255.255.255") != 4 {
+    return 1;
+  }
+  if ip_len(&"256.0.0.1") != 0 || ip_len(&"1.2.3") != 0 || ip_len(&"1.2.3.4.5") != 0 || ip_len(&"") != 0 || ip_len(&"a.b.c.d") != 0 || ip_len(&"1.2.3.") != 0 || ip_len(&"1..3.4") != 0 {
+    return 2;
+  }
+  if ip_len(&"::1") != 16 || ip_len(&"::") != 16 || ip_len(&"fe80::1") != 16 || ip_len(&"1:2:3:4:5:6:7:8") != 16 || ip_len(&"1::") != 16 || ip_len(&"2001:DB8::1") != 16 {
+    return 3;
+  }
+  if ip_len(&"1::2::3") != 0 || ip_len(&":::") != 0 || ip_len(&"12345::") != 0 || ip_len(&"1:2") != 0 || ip_len(&":1:2:3:4:5:6:7") != 0 || ip_len(&"1:2:3:4:5:6:7:8:9") != 0 || ip_len(&"::g") != 0 {
+    return 4;
+  }
+  // IPv4 の CIDR の境界。
+  if in_cidr(&"127.0.0.0/8", &"127.255.255.255") != 1 || in_cidr(&"127.0.0.0/8", &"127.0.0.0") != 1 {
+    return 5;
+  }
+  if in_cidr(&"127.0.0.0/8", &"126.255.255.255") != 0 || in_cidr(&"127.0.0.0/8", &"128.0.0.0") != 0 {
+    return 6;
+  }
+  if in_cidr(&"10.1.2.0/23", &"10.1.3.255") != 1 || in_cidr(&"10.1.2.0/23", &"10.1.4.0") != 0 || in_cidr(&"10.1.2.0/23", &"10.1.1.255") != 0 {
+    return 7;
+  }
+  if in_cidr(&"0.0.0.0/0", &"203.0.113.9") != 1 || in_cidr(&"192.0.2.7/32", &"192.0.2.7") != 1 || in_cidr(&"192.0.2.7/32", &"192.0.2.8") != 0 || in_cidr(&"192.0.2.7", &"192.0.2.7") != 1 {
+    return 8;
+  }
+  if in_cidr(&"10.0.0.0/33", &"10.0.0.1") != 0 - 1 || in_cidr(&"10.0.0.0/", &"10.0.0.1") != 0 - 1 || in_cidr(&"10.0.0.0/x", &"10.0.0.1") != 0 - 1 || in_cidr(&"10.0.0/8", &"10.0.0.1") != 0 - 1 {
+    return 9;
+  }
+  // IPv6 の CIDR の境界と、族（IPv4・IPv6）の違い。
+  if in_cidr(&"::1/128", &"::1") != 1 || in_cidr(&"::1/128", &"::2") != 0 || in_cidr(&"::1/128", &"::") != 0 {
+    return 10;
+  }
+  if in_cidr(&"fd00::/8", &"fd12::1") != 1 || in_cidr(&"fd00::/8", &"fe00::1") != 0 || in_cidr(&"2001:db8::/32", &"2001:db8:ffff::1") != 1 || in_cidr(&"2001:db8::/32", &"2001:db9::1") != 0 {
+    return 11;
+  }
+  if in_cidr(&"::/0", &"fe80::1") != 1 || in_cidr(&"::1/129", &"::1") != 0 - 1 {
+    return 12;
+  }
+  if in_cidr(&"127.0.0.0/8", &"::1") != 0 || in_cidr(&"::1/128", &"127.0.0.1") != 0 {
+    return 13;
+  }
+  // 既定の許可リストはループバックだけ。
+  let d = default_allowlist();
+  if !allowed(&d, &"127.0.0.1") || !allowed(&d, &"127.200.3.4") || !allowed(&d, &"::1") {
+    return 14;
+  }
+  if allowed(&d, &"192.0.2.1") || allowed(&d, &"10.0.0.1") || allowed(&d, &"::2") || allowed(&d, &"fe80::1") || allowed(&d, &"") || allowed(&d, &"not-an-address") {
+    return 15;
+  }
+  // 設定で足せる。空の許可リストは、どこも許可しない。
+  let mut extended = default_allowlist();
+  match parse_cidr(&"10.0.0.0/8") {
+    Some(c) => {
+      extended.push(c);
+    }
+    None => {}
+  }
+  if !allowed(&extended, &"10.9.9.9") || allowed(&extended, &"11.0.0.1") || !allowed(&extended, &"127.0.0.1") {
+    return 16;
+  }
+  let empty = List.new();
+  if allowed(&empty, &"127.0.0.1") {
+    return 17;
+  }
+  return 0;
+}
+
+// 時刻は注入した値（ナノ秒）。窓は 1 秒（1,000,000,000 ナノ秒）、毎窓 20 応答。
+fn rrl_cases() -> Int
+  intent "RRL の窓・接続元ごとの計数・状態表の上限の試験"
+  requires none
+  ensures none
+  effects none
+{
+  let second = 1000000000;
+  // 同じ窓の中で、20 は受理、21 以降は破棄。
+  let mut r = rrl_default();
+  let mut i = 1;
+  while i <= 20 {
+    if !rrl_allow(&mut r, &"192.0.2.1", 5 * second) {
+      return 100 + i;
+    }
+    i = i + 1;
+  }
+  if rrl_allow(&mut r, &"192.0.2.1", 5 * second) || rrl_allow(&mut r, &"192.0.2.1", 5 * second) {
+    return 130;
+  }
+  // 窓の終わりの直前までは破棄のまま、窓の長さが過ぎた時点で次の窓（また 20 まで受理）。
+  if rrl_allow(&mut r, &"192.0.2.1", 6 * second - 1) {
+    return 131;
+  }
+  let mut k = 1;
+  while k <= 20 {
+    if !rrl_allow(&mut r, &"192.0.2.1", 6 * second) {
+      return 140 + k;
+    }
+    k = k + 1;
+  }
+  if rrl_allow(&mut r, &"192.0.2.1", 6 * second + 1) {
+    return 170;
+  }
+  // 計数は接続元ごと。1 つの接続元が上限でも、別の接続元は通る。
+  if !rrl_allow(&mut r, &"192.0.2.2", 6 * second + 1) || !rrl_allow(&mut r, &"::1", 6 * second + 1) {
+    return 171;
+  }
+  // 窓は、その接続元の最初の応答から数える固定の窓。300 ミリ秒から始まる窓は 1,300 ミリ秒の直前まで。
+  let mut r2 = rrl_default();
+  let start = 300000000;
+  let mut j = 1;
+  while j <= 20 {
+    if !rrl_allow(&mut r2, &"198.51.100.1", start) {
+      return 180 + j;
+    }
+    j = j + 1;
+  }
+  if rrl_allow(&mut r2, &"198.51.100.1", start + second - 1) {
+    return 210;
+  }
+  if !rrl_allow(&mut r2, &"198.51.100.1", start + second) {
+    return 211;
+  }
+  // 上限（limit）を変えた状態: 毎窓 3 応答。
+  let mut r3 = rrl_new(3, second, 100);
+  if !rrl_allow(&mut r3, &"a", 0) || !rrl_allow(&mut r3, &"a", 1) || !rrl_allow(&mut r3, &"a", 2) || rrl_allow(&mut r3, &"a", 3) {
+    return 212;
+  }
+  return 0;
+}
+
+fn key_of(i: Int) -> String
+  intent "i ごとに異なる接続元のキーを作る（0 以上 100,000 未満）"
+  requires 0 <= i && i < 100000
+  ensures none
+  effects none
+{
+  let mut b = "k".as_bytes();
+  b.push(48 + i / 10000 % 10);
+  b.push(48 + i / 1000 % 10);
+  b.push(48 + i / 100 % 10);
+  b.push(48 + i / 10 % 10);
+  b.push(48 + i % 10);
+  return b.to_string_utf8().unwrap_or("");
+}
+
+// 状態表は 10,000 件まで。超えたら最も古く作られたものを追い出して使い回す（追い出された接続元の計数は 0 から数え直す）。
+fn rrl_table_cases() -> Int
+  intent "RRL の状態表の上限と追い出しの試験"
+  requires none
+  ensures none
+  effects none
+{
+  let mut r = rrl_default();
+  // 最初の接続元 k00000 が窓の上限を使い切る（t = 0）。
+  let mut i = 0;
+  while i < 20 {
+    rrl_allow(&mut r, &key_of(0), 0);
+    i = i + 1;
+  }
+  if rrl_allow(&mut r, &key_of(0), 1) {
+    return 300;
+  }
+  // 別の接続元を 9,999 件足して満杯（10,000 件）にする。k00000 はまだ表にあり、破棄されたまま。
+  let mut n = 1;
+  while n < 10000 {
+    if !rrl_allow(&mut r, &key_of(n), 2) {
+      return 301;
+    }
+    n = n + 1;
+  }
+  if rrl_size(&r) != 10000 || r.evictions != 0 {
+    return 302;
+  }
+  if rrl_allow(&mut r, &key_of(0), 3) {
+    return 303;
+  }
+  // 10,000 件目の別の接続元で、最も古い k00000 が追い出される。表は 10,000 件のまま。
+  if !rrl_allow(&mut r, &key_of(10000), 4) {
+    return 304;
+  }
+  if rrl_size(&r) != 10000 || r.evictions != 1 {
+    return 305;
+  }
+  // k00000 は状態が消えたので、同じ窓の中でも新しい接続元として受理される（そのとき次に古い k00001 が追い出される）。
+  if !rrl_allow(&mut r, &key_of(0), 5) {
+    return 306;
+  }
+  if rrl_size(&r) != 10000 || r.evictions != 2 {
+    return 307;
+  }
+  // 追い出された k00001 も、もとの状態（1 応答）を失い、新しい接続元として数え直す（20 まで受理）。
+  let mut c = 1;
+  while c <= 20 {
+    if !rrl_allow(&mut r, &key_of(1), 6) {
+      return 310 + c;
+    }
+    c = c + 1;
+  }
+  if rrl_allow(&mut r, &key_of(1), 7) {
+    return 340;
+  }
+  // 小さい表（cap 3）でも、追い出しの順は作られた順。
+  let mut s = rrl_new(1, 1000000000, 3);
+  rrl_allow(&mut s, &"a", 0);
+  rrl_allow(&mut s, &"b", 0);
+  rrl_allow(&mut s, &"c", 0);
+  // a, b, c は各 1 応答（上限）。d で a が追い出され、a は新しい接続元になって受理。b, c は追い出されていないので破棄のまま。
+  if !rrl_allow(&mut s, &"d", 0) || !rrl_allow(&mut s, &"a", 0) {
+    return 341;
+  }
+  if rrl_size(&s) != 3 || s.evictions != 2 {
+    return 342;
+  }
+  if rrl_allow(&mut s, &"c", 0) {
+    return 343;
+  }
+  return 0;
+}
+
+// 文字列の長さの合計が total バイトの TXT（255 バイトずつに分ける）を回答に持つ応答（質問と同じ名前）。
+fn txt_response(total: Int, edns: Option<Edns>) -> Message
+  intent "TXT の回答 1 つを持つ応答を作る"
+  requires 0 <= total && total <= 4000
+  ensures none
+  effects none
+{
+  let mut qs = List.new();
+  qs.push(new_question(name(&"t.example.org"), 16, 1));
+  let mut strings = List.new();
+  let mut left = total;
+  let mut first = true;
+  while left > 0 || first {
+    first = false;
+    let chunk = match left > 255 {
+      true => 255,
+      false => left,
+    };
+    let mut s = Bytes.new();
+    let mut i = 0;
+    while i < chunk {
+      s.push(120);
+      i = i + 1;
+    }
+    strings.push(s);
+    left = left - chunk;
+  }
+  let mut an = List.new();
+  an.push(new_record(name(&"t.example.org"), 1, 60, RData.Txt(strings)));
+  return new_message(new_header(7, 33792), qs, an, List.new(), List.new(), edns);
+}
+
+// 応答の符号化（圧縮あり）がちょうど target バイトになる、文字列の長さの合計。見つからなければ -1。
+fn txt_len_for(target: Int, edns: Option<Edns>) -> Int
+  intent "応答がちょうど target バイトになる TXT の文字列の長さの合計を探す"
+  requires 1 <= target
+  ensures none
+  effects none
+{
+  let mut found = 0 - 1;
+  let mut l = 0;
+  while found < 0 && l <= 2000 {
+    let size = fit_size(&txt_response(l, edns.clone()));
+    if size == target {
+      found = l;
+    }
+    l = l + 1;
+  }
+  return found;
+}
+
+fn fit_size(m: &Message) -> Int
+  intent "応答を切り詰めずに符号化したときの大きさ（失敗は -1）"
+  requires none
+  ensures none
+  effects none
+{
+  return match fit_udp(&m, 65535) {
+    Ok((b, cut)) => b.byte_len(),
+    Err(e) => 0 - 1,
+  };
+}
+
+// 指定した limit で fit_udp にかけた結果。（大きさ、切り詰めたか）。失敗は（-1、false）。
+fn fitted(m: &Message, limit: Int) -> (Int, Bool)
+  intent "応答を limit に収めた結果の大きさと、切り詰めたか"
+  requires 1 <= limit
+  ensures none
+  effects none
+{
+  return match fit_udp(&m, limit) {
+    Ok((b, cut)) => (b.byte_len(), cut),
+    Err(e) => (0 - 1, false),
+  };
+}
+
+fn edns_of(size: Int) -> Option<Edns>
+  intent "UDP の大きさを size と名乗る EDNS0"
+  requires 0 <= size && size <= 65535
+  ensures none
+  effects none
+{
+  return Some(new_edns(size, 0, 0, 0, Bytes.new()));
+}
+
+fn limit_cases() -> Int
+  intent "UDP の大きさの決め方の試験（EDNS0 の 511・512・1,232・1,233 と、EDNS0 なし）"
+  requires none
+  ensures none
+  effects none
+{
+  if udp_limit(&None) != 512 {
+    return 400;
+  }
+  if udp_limit(&edns_of(0)) != 512 || udp_limit(&edns_of(511)) != 512 || udp_limit(&edns_of(512)) != 512 {
+    return 401;
+  }
+  if udp_limit(&edns_of(513)) != 513 || udp_limit(&edns_of(1231)) != 1231 || udp_limit(&edns_of(1232)) != 1232 {
+    return 402;
+  }
+  if udp_limit(&edns_of(1233)) != 1232 || udp_limit(&edns_of(4096)) != 1232 || udp_limit(&edns_of(65535)) != 1232 {
+    return 403;
+  }
+  return 0;
+}
+
+// 応答がちょうど limit なら切り詰めず、limit + 1 なら TC にする。
+fn boundary(code: Int, edns: Option<Edns>, limit: Int) -> Int
+  intent "応答の大きさが limit ちょうどと limit + 1 の境界を確かめる"
+  requires 1 <= limit
+  ensures none
+  effects none
+{
+  let l = txt_len_for(limit, edns.clone());
+  if l < 0 {
+    return code;
+  }
+  let (exact_size, exact_cut) = fitted(&txt_response(l, edns.clone()), limit);
+  if exact_size != limit || exact_cut {
+    return code + 1;
+  }
+  let (over_size, over_cut) = fitted(&txt_response(l + 1, edns.clone()), limit);
+  if !over_cut || over_size >= limit {
+    return code + 2;
+  }
+  return 0;
+}
+
+fn tc_cases() -> Int
+  intent "TC の試験（応答の大きさの境界）"
+  requires none
+  ensures none
+  effects none
+{
+  // EDNS0 なし: 上限 512。応答 512 は通り、513 は TC。
+  let mut r = boundary(410, None, 512);
+  if r != 0 {
+    return r;
+  }
+  // EDNS0 の要求 511 は 512 として扱う（応答 512 は通り、513 は TC）。EDNS0 の OPT が付く分、応答は 11 バイト大きい。
+  r = boundary(420, edns_of(511), udp_limit(&edns_of(511)));
+  if r != 0 {
+    return r;
+  }
+  r = boundary(430, edns_of(512), udp_limit(&edns_of(512)));
+  if r != 0 {
+    return r;
+  }
+  r = boundary(440, edns_of(1232), udp_limit(&edns_of(1232)));
+  if r != 0 {
+    return r;
+  }
+  // 1,233 は 1,232 に抑える（応答 1,232 は通り、1,233 は TC）。
+  r = boundary(450, edns_of(1233), udp_limit(&edns_of(1233)));
+  if r != 0 {
+    return r;
+  }
+  r = boundary(460, edns_of(513), udp_limit(&edns_of(513)));
+  if r != 0 {
+    return r;
+  }
+  // 切り詰めた応答: TC ビットが立ち、回答・権威・追加がなく、質問と OPT は残る。
+  let full = txt_response(200, edns_of(1232));
+  let cut = truncated(&full);
+  if cut.header.flags != full.header.flags + 512 || cut.header.id != 7 {
+    return 470;
+  }
+  if cut.answers.len() != 0 || cut.authority.len() != 0 || cut.additional.len() != 0 || cut.questions.len() != 1 || cut.edns.is_none() {
+    return 471;
+  }
+  // 既に TC なら、もう一度足さない。
+  if truncated(&cut).header.flags != cut.header.flags {
+    return 472;
+  }
+  return 0;
+}
+
+fn idle_cases() -> Int
+  intent "TCP のアイドル期限の試験（注入した時刻で、10 秒ちょうどは維持・超えたら切断）"
+  requires none
+  ensures none
+  effects none
+{
+  let second = 1000000000;
+  let idle = 10 * second;
+  let last = 7 * second + 123;
+  // 最後の受信から 10 秒以内は維持、10 秒を超えたら切断。
+  if idle_expired(last, last, idle) || idle_expired(last, last + idle - 1, idle) || idle_expired(last, last + idle, idle) {
+    return 500;
+  }
+  if !idle_expired(last, last + idle + 1, idle) || !idle_expired(last, last + 11 * second, idle) {
+    return 501;
+  }
+  // 残りのミリ秒: 受信直後は 10,000、1 ミリ秒経てば 9,999、ちょうど 10 秒で 0、期限を超えれば 0。
+  if idle_remaining_ms(last, last, idle) != 10000 || idle_remaining_ms(last, last + 1000000, idle) != 9999 {
+    return 502;
+  }
+  if idle_remaining_ms(last, last + idle - 1, idle) != 1 || idle_remaining_ms(last, last + idle, idle) != 0 || idle_remaining_ms(last, last + idle + 1, idle) != 0 {
+    return 503;
+  }
+  // 受信のたびに最後の受信が更新されるので、10 秒を超えて続く接続でも、受信の間隔が 10 秒以内なら維持される。
+  let mut t = last;
+  let mut i = 0;
+  while i < 5 {
+    let next = t + 9 * second;
+    if idle_expired(t, next, idle) {
+      return 504;
+    }
+    t = next;
+    i = i + 1;
+  }
+  return 0;
+}
+
+// 既定の設定と、設定の範囲の検査。応答する値打ちの判定（空のデータグラム・送信元ポート 0）。
+fn config_cases() -> Int
+  intent "既定の設定・設定の検査・応答の可否の試験"
+  requires none
+  ensures none
+  effects none
+{
+  let d = default_config();
+  if d.udp_host != "127.0.0.1" || d.tcp_host != "127.0.0.1" || d.udp_port != 5300 || d.tcp_port != 5300 || d.udp_max != 65507 {
+    return 600;
+  }
+  if d.rrl_limit != 20 || d.rrl_window_ns != 1000000000 || d.rrl_cap != 10000 || d.tcp_max_conns != 256 || d.tcp_idle_ms != 10000 {
+    return 601;
+  }
+  if !allowed(&d.allow, &"127.0.0.1") || !allowed(&d.allow, &"::1") || allowed(&d.allow, &"10.0.0.1") {
+    return 602;
+  }
+  if !config_ok(&d) {
+    return 603;
+  }
+  // 境界: ちょうどは受理、1 つ外は拒否。
+  let mut c = default_config();
+  c.udp_port = 0;
+  c.tcp_port = 65535;
+  c.udp_max = 1;
+  c.tcp_max_conns = 4096;
+  if !config_ok(&c) {
+    return 604;
+  }
+  let mut b1 = default_config();
+  b1.udp_port = 65536;
+  let mut b2 = default_config();
+  b2.tcp_port = 0 - 1;
+  let mut b3 = default_config();
+  b3.udp_max = 0;
+  let mut b4 = default_config();
+  b4.udp_max = 65508;
+  let mut b5 = default_config();
+  b5.tcp_max_conns = 0;
+  let mut b6 = default_config();
+  b6.tcp_max_conns = 4097;
+  let mut b7 = default_config();
+  b7.rrl_limit = 0;
+  let mut b8 = default_config();
+  b8.tcp_idle_ms = 0;
+  let mut b9 = default_config();
+  b9.rrl_cap = 0;
+  if config_ok(&b1) || config_ok(&b2) || config_ok(&b3) || config_ok(&b4) || config_ok(&b5) || config_ok(&b6) || config_ok(&b7) || config_ok(&b8) || config_ok(&b9) {
+    return 605;
+  }
+  // 応答の可否: 空のデータグラムと送信元ポート 0 には応答しない（応答の送信先は 1〜65,535）。
+  if answerable(0, 5000) || answerable(12, 0) || answerable(12, 65536) || answerable(0, 0) {
+    return 606;
+  }
+  if !answerable(1, 1) || !answerable(12, 65535) || !answerable(65507, 53) {
+    return 607;
+  }
+  return 0;
+}
+
+pub fn run() -> Int
+  intent "入出力を持たない判定の試験をすべて実行し、0 か最初に落ちた番号を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let a = addr_cases();
+  if a != 0 {
+    return a;
+  }
+  let b = rrl_cases();
+  if b != 0 {
+    return b;
+  }
+  let c = rrl_table_cases();
+  if c != 0 {
+    return c;
+  }
+  let d = limit_cases();
+  if d != 0 {
+    return d;
+  }
+  let e = tc_cases();
+  if e != 0 {
+    return e;
+  }
+  let f = idle_cases();
+  if f != 0 {
+    return f;
+  }
+  return config_cases();
+}
