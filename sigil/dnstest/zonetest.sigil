@@ -122,9 +122,9 @@ fn export_twice(text: &String, origin: &Bytes, ttl: Int) -> Result<(String, Stri
   effects none
 {
   let z1 = import_zone(&text, &origin, ZoneKind.Public, Some(ttl))?;
-  let t1 = export_zone(&z1);
+  let t1 = export_zone(&z1)?;
   let z2 = import_zone(&t1, &origin, ZoneKind.Public, Some(ttl))?;
-  let t2 = export_zone(&z2);
+  let t2 = export_zone(&z2)?;
   return Ok((t1, t2, z2.record_count));
 }
 
@@ -220,9 +220,12 @@ fn variety_case() -> Int
 {
   let origin = dn(&"test.example");
   return match import_zone(&variety_text(), &origin, ZoneKind.Public, Some(300)) {
-    Ok(z) => match export_zone(&z) == variety_expected() {
-      true => 0,
-      false => 11,
+    Ok(z) => match export_zone(&z) {
+      Ok(t) => match t == variety_expected() {
+        true => 0,
+        false => 11,
+      },
+      Err(e2) => 11,
     },
     Err(e) => 12,
   };
@@ -966,7 +969,7 @@ fn kind_inner() -> Result<Int, ZoneError>
   }
   // 内部ゾーンで TTL を省いたレコードは 30 秒になる。書き出しにも出る。
   let iz = import_zone(&"a A 1.2.3.4", &internal, ZoneKind.Internal, None)?;
-  if export_zone(&iz) != "$ORIGIN sigil.internal.\n$TTL 30\na.sigil.internal. 30 IN A 1.2.3.4\n" {
+  if export_zone(&iz)? != "$ORIGIN sigil.internal.\n$TTL 30\na.sigil.internal. 30 IN A 1.2.3.4\n" {
     return Ok(9);
   }
   // 形式の検査: 起点の SOA がない（13）・NS がない（21）ゾーンは、ストアに入れられない。
@@ -1074,6 +1077,93 @@ pub fn rdata_size_case() -> Int
   };
 }
 
+// 書き出しの大きさ（取り込み直せること）。有効な UTF-8 の文字列はそのまま書き出して大きくならず、
+// それでも 4 MiB を超えるときは、取り込めないファイルを作らずに TooLarge で断る。
+fn export_size_inner() -> Result<Int, ZoneError>
+  intent "書き出しの大きさの上限を確かめる"
+  requires none
+  ensures none
+  effects none
+{
+  // 有効な UTF-8（非 ASCII）はそのまま書き出す。
+  let z = import_zone(&"a TXT \"é\"", &org(), ZoneKind.Public, None)?;
+  if export_zone(&z)? != "$ORIGIN example.org.\n$TTL 300\na.example.org. 300 IN TXT \"é\"\n" {
+    return Ok(1);
+  }
+  // 有効な UTF-8 でない文字列は、1 バイトずつ \DDD にする。
+  let mut bin = List.new();
+  let mut rawbytes = Bytes.new();
+  rawbytes.push(255);
+  rawbytes.push(65);
+  bin.push(rawbytes);
+  let mut zb = zone_new(org(), ZoneKind.Public, None)?;
+  zone_add(&mut zb, &dn(&"b.example.org"), 300, RData.Txt(bin))?;
+  if export_zone(&zb)? != "$ORIGIN example.org.\n$TTL 300\nb.example.org. 300 IN TXT \"\\255A\"\n" {
+    return Ok(2);
+  }
+  // 非 ASCII の TXT を持つ 1,000 レコード。書き出しは、取り込んだファイルの大きさを超えず、取り込み直せる。
+  let mut suffix = " TXT \"".as_bytes();
+  let mut k = 0;
+  while k < 100 {
+    suffix.push(195);
+    suffix.push(169);
+    k = k + 1;
+  }
+  suffix.push(34);
+  suffix.push(10);
+  let mut text = Bytes.new();
+  let mut n = 0;
+  while n < 1000 {
+    text.push(114);
+    text.extend(&digits5(n));
+    text.extend(&suffix);
+    n = n + 1;
+  }
+  let input = text_of(text);
+  let big = import_zone(&input, &org(), ZoneKind.Public, None)?;
+  let exported = export_zone(&big)?;
+  if exported.byte_len() >= input.byte_len() * 2 {
+    return Ok(3);
+  }
+  let again = import_zone(&exported, &org(), ZoneKind.Public, None)?;
+  if again.record_count != 1000 || export_zone(&again)? != exported {
+    return Ok(4);
+  }
+  // 有効な UTF-8 でない 65,280 バイトの TXT を 17 レコード（4 倍に展開すると 4 MiB を超える）。書き出しは TooLarge。
+  let mut strings = List.new();
+  let mut j = 0;
+  while j < 255 {
+    strings.push(rep(200, 255));
+    j = j + 1;
+  }
+  let mut zl = zone_new(org(), ZoneKind.Public, None)?;
+  let mut m = 0;
+  while m < 17 {
+    zone_add(&mut zl, &host_name(m), 60, RData.Txt(strings.clone()))?;
+    m = m + 1;
+  }
+  let too_large = match export_zone(&zl) {
+    Ok(t) => 0,
+    Err(e) => zone_error_code(&e),
+  };
+  if too_large != 16 {
+    return Ok(5);
+  }
+  return Ok(0);
+}
+
+pub fn export_size_case() -> Int
+  intent "書き出しの大きさの試験。0 なら通った"
+  requires none
+  ensures none
+  effects none
+{
+  return match export_size_inner() {
+    Ok(k) => k,
+    Err(e) => 9,
+  };
+}
+
 pub fn run() -> Int
   intent "ゾーンモデル・ゾーンファイルの試験をすべて実行し、0 か最初に落ちた番号を返す"
   requires none
@@ -1099,6 +1189,10 @@ pub fn run() -> Int
   let e = limit_cases();
   if e != 0 {
     return e;
+  }
+  let h = export_size_case();
+  if h != 0 {
+    return 360 + h;
   }
   let g = rdata_size_case();
   if g != 0 {

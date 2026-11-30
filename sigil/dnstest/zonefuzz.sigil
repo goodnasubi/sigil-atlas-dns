@@ -234,9 +234,13 @@ fn stable(z: &Zone, which: Int) -> Result<Int, ZoneError>
   if z.record_count > 10000 {
     return Ok(1);
   }
-  let t1 = export_zone(&z);
+  // 書き出しが 4 MiB を超えるなら、書き出しは TooLarge で断る（取り込めない大きさのファイルは作らない）。断られたら、確かめることがない。
+  if export_zone(&z).is_err() {
+    return Ok(0);
+  }
+  let t1 = export_zone(&z)?;
   let z2 = import_zone(&t1, &origin_of(which), kind_of(which), Some(z.default_ttl))?;
-  let t2 = export_zone(&z2);
+  let t2 = export_zone(&z2)?;
   if t1 != t2 {
     return Ok(2);
   }

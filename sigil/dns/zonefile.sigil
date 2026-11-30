@@ -915,16 +915,18 @@ fn push_name(out: &mut Bytes, name: &Bytes)
 
 // 引用符つきの文字列として足す。
 fn push_quoted(out: &mut Bytes, b: &Bytes)
-  intent "文字列を引用符つきで足す。引用符・バックスラッシュ・表示できないバイトはエスケープする"
+  intent "文字列を引用符つきで足す。引用符・バックスラッシュ・制御文字はエスケープする。128 以上のバイトは、全体が有効な UTF-8 ならそのまま、そうでなければエスケープする"
   requires none
   ensures none
   effects none
 {
+  // 有効な UTF-8 の文字列は、取り込みもそのまま読める。エスケープ（1 バイトが 4 バイト）で大きくなるのを避け、取り込みの上限（4 MiB）に収まりやすくする。
+  let raw_high = b.to_string_utf8().is_ok();
   out.push(34);
   let mut i = 0;
   while i < b.byte_len() {
     let c = b.get(i).unwrap_or(0);
-    if c == 34 || c == 92 || c < 32 || c > 126 {
+    if c == 34 || c == 92 || c < 32 || c == 127 || (c > 127 && !raw_high) {
       push_escaped(&mut out, c);
     } else {
       out.push(c);
@@ -1063,8 +1065,9 @@ fn type_name(t: Int) -> String
 }
 
 // ゾーンをゾーンファイルの文字列にする。取り込める書き方で、名前はすべて絶対名、TTL とクラスは毎行書く。
-pub fn export_zone(z: &Zone) -> String
-  intent "ゾーンをゾーンファイルの文字列にする"
+// 書き出しが 4 MiB（取り込みの上限）を超えるときは TooLarge。書き出せたものは、必ず取り込み直せる大きさに収まる。
+pub fn export_zone(z: &Zone) -> Result<String, ZoneError>
+  intent "ゾーンをゾーンファイルの文字列にする。4 MiB を超えるなら TooLarge"
   requires none
   ensures none
   effects none
@@ -1077,11 +1080,11 @@ pub fn export_zone(z: &Zone) -> String
   push_int(&mut out, z.default_ttl);
   out.push(10);
   let mut i = 0;
-  while i < z.nodes.len() {
+  while i < z.nodes.len() && out.byte_len() <= 4194304 {
     match z.nodes.get(i) {
       Some(n) => {
         let mut k = 0;
-        while k < n.rrs.len() {
+        while k < n.rrs.len() && out.byte_len() <= 4194304 {
           match n.rrs.get(k) {
             Some(r) => {
               push_name(&mut out, &n.name);
@@ -1102,5 +1105,8 @@ pub fn export_zone(z: &Zone) -> String
     }
     i = i + 1;
   }
-  return out.to_string_utf8().unwrap_or("");
+  if out.byte_len() > 4194304 {
+    return Err(ZoneError.TooLarge);
+  }
+  return out.to_string_utf8().map_err(|e| ZoneError.BadValue);
 }
