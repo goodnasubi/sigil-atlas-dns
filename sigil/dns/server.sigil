@@ -427,13 +427,14 @@ fn accept_loop(l: &TcpListener, srv: &Server, budget: Int, cap: &Capacity) -> In
     let mut accepted = 0;
     let mut fails = 0;
     while (budget < 0 || accepted < budget) && fails < 1000 {
-      let slot = g.reserve();
       match l.accept() {
         Ok(st) => {
           fails = 0;
           accepted = accepted + 1;
           match cap.try_acquire() {
             Some(permit) => {
+              // 枠の確保は、上限の確認を通った接続だけ。上限で拒否する接続のために、受け付けが止まらないようにする。
+              let slot = g.reserve();
               let host = match st.peer_addr() {
                 Ok((h, p)) => h,
                 Err(e) => "",
