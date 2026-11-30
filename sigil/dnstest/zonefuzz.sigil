@@ -1,0 +1,321 @@
+// ゾーンファイル取り込みの変異試験（ADR 0073 決定 7 第 2 段の完了条件）。
+// 乱数の種を固定して（種 2851、線形合同法）、試験用のゾーンファイルに変異を当てた入力を作り、取り込みにかける。
+//   digest: 最初の 128 件の変異入力のダイジェスト（SHA-256 の先頭 7 バイトを整数にしたもの）。tests/expected/ の値と一致しなければならない。
+//   run:    2,000 件の変異入力を取り込みにかけ、不変条件が破れた件数 × 100000 + 取り込みに成功した件数を返す。
+//           クラッシュ（異常停止）・ハングは、プロセスの終了コードやタイムアウトで分かる。入力は元の 2 倍を超えない範囲で変異するので、メモリは膨らまない。
+// 不変条件: 取り込みは必ず Ok か Err で終わる。Ok なら、書き出し→取り込み→書き出しの結果が、最初の書き出しと同じで、レコードは 10,000 以下。
+
+module dnstest.zonefuzz
+  targets server
+  trust none
+
+use dns.name.from_dotted;
+use dns.zone.Zone;
+use dns.zone.ZoneError;
+use dns.zone.ZoneKind;
+use dns.zonefile.export_zone;
+use dns.zonefile.import_zone;
+use dnstest.zonedata.corp_text;
+use dnstest.zonedata.example_text;
+use dnstest.zonedata.internal_text;
+use dnstest.zonetest.variety_text;
+
+fn next(seed: Int) -> Int
+  intent "乱数の状態を 1 つ進める"
+  requires 0 <= seed && seed < 2147483648
+  ensures 0 <= result && result < 2147483648
+  effects none
+{
+  return (seed * 1103515245 + 12345) % 2147483648;
+}
+
+fn pick(seed: Int, n: Int) -> Int
+  intent "状態から 0 以上 n 未満の整数を取り出す"
+  requires 1 <= n && n <= 65536 && 0 <= seed && seed < 2147483648
+  ensures 0 <= result && result < n
+  effects none
+{
+  return seed / 65536 % n;
+}
+
+// 変異の元（番号）。0: example.com、1: corp.example.com、2: sigil.internal（内部）、3: test.example（書き方の揺れ）。
+fn corpus(i: Int) -> String
+  intent "変異の元のゾーンファイルを返す"
+  requires 0 <= i && i < 4
+  ensures none
+  effects none
+{
+  return match i {
+    0 => example_text(),
+    1 => corp_text(),
+    2 => internal_text(),
+    _ => variety_text(),
+  };
+}
+
+fn origin_of(i: Int) -> Bytes
+  intent "変異の元のゾーンの起点を返す"
+  requires 0 <= i && i < 4
+  ensures none
+  effects none
+{
+  let t = match i {
+    0 => "example.com",
+    1 => "corp.example.com",
+    2 => "sigil.internal",
+    _ => "test.example",
+  };
+  return from_dotted(&t).unwrap_or(Bytes.new());
+}
+
+fn kind_of(i: Int) -> ZoneKind
+  intent "変異の元のゾーンの種別を返す"
+  requires 0 <= i && i < 4
+  ensures none
+  effects none
+{
+  return match i {
+    2 => ZoneKind.Internal,
+    _ => ZoneKind.Public,
+  };
+}
+
+// 構文を壊しやすい文字。
+fn special(i: Int) -> Int
+  intent "字句を壊しやすい文字（括弧・引用符・バックスラッシュ・コメント・$・@・改行・空白・点・* ・数字）を番号で返す"
+  requires 0 <= i && i < 16
+  ensures 0 <= result && result <= 255
+  effects none
+{
+  return match i {
+    0 => 40,
+    1 => 41,
+    2 => 34,
+    3 => 92,
+    4 => 59,
+    5 => 36,
+    6 => 64,
+    7 => 10,
+    8 => 32,
+    9 => 46,
+    10 => 42,
+    11 => 48,
+    12 => 57,
+    13 => 58,
+    14 => 255,
+    _ => 0,
+  };
+}
+
+fn slice_or_empty(b: &Bytes, start: Int, end: Int) -> Bytes
+  intent "範囲が正しければ複製し、そうでなければ空にする"
+  requires none
+  ensures none
+  effects none
+{
+  if start < 0 || end < start || end > b.byte_len() {
+    return Bytes.new();
+  }
+  return b.slice(start, end).unwrap_or(Bytes.new());
+}
+
+// 変異を 1 つ当てる。長さが元の 2 倍（8 KiB 未満の元に対して 16 KiB）を超えるときは、当てずに返す。
+fn mutate_once(b: Bytes, seed: Int) -> (Bytes, Int)
+  intent "ゾーンファイルの文字列に変異を 1 つ当てる"
+  requires 0 <= seed && seed < 2147483648
+  ensures none
+  effects none
+{
+  let len = b.byte_len();
+  let s1 = next(seed);
+  if len == 0 || len > 16384 {
+    return (b, s1);
+  }
+  let op = pick(s1, 8);
+  let s2 = next(s1);
+  let pos = pick(s2, len);
+  let s3 = next(s2);
+  let val = pick(s3, 256);
+  let s4 = next(s3);
+  let sp = special(pick(s4, 16));
+  let s5 = next(s4);
+  let mut out = b;
+  if op == 0 {
+    let _ = out.set(pos, val);
+  }
+  if op == 1 {
+    out = slice_or_empty(&out, 0, pos);
+  }
+  if op == 2 {
+    let head = slice_or_empty(&out, 0, pos);
+    let tail = slice_or_empty(&out, pos, len);
+    let mut mid = head;
+    mid.push(sp);
+    mid.extend(&tail);
+    out = mid;
+  }
+  if op == 3 {
+    let head = slice_or_empty(&out, 0, pos);
+    let tail = slice_or_empty(&out, pos + 1, len);
+    let mut mid = head;
+    mid.extend(&tail);
+    out = mid;
+  }
+  if op == 4 {
+    // 構文を壊しやすい文字で置き換える。
+    let _ = out.set(pos, sp);
+  }
+  if op == 5 {
+    // 構文を壊しやすい文字を連続して挿入する（最大 40 個）。
+    let run = 1 + pick(s5, 40);
+    let head = slice_or_empty(&out, 0, pos);
+    let tail = slice_or_empty(&out, pos, len);
+    let mut mid = head;
+    let mut k = 0;
+    while k < run {
+      mid.push(sp);
+      k = k + 1;
+    }
+    mid.extend(&tail);
+    out = mid;
+  }
+  if op == 6 {
+    // 範囲の複製。
+    let end = pos + 1 + pick(s5, 200);
+    let part = slice_or_empty(&out, pos, end);
+    let head = slice_or_empty(&out, 0, end);
+    let tail = slice_or_empty(&out, end, len);
+    let mut mid = head;
+    mid.extend(&part);
+    mid.extend(&tail);
+    out = mid;
+  }
+  if op == 7 {
+    // 2 つのバイトの入れ替え。
+    let other = pick(s5, len);
+    let x = out.get(pos).unwrap_or(0);
+    let y = out.get(other).unwrap_or(0);
+    let _ = out.set(pos, y);
+    let _ = out.set(other, x);
+  }
+  return (out, s5);
+}
+
+// 変異の元を選び、1〜3 回の変異を当てる。戻り値は（入力、元の番号、次の状態）。
+fn make_input(seed: Int) -> (Bytes, Int, Int)
+  intent "1 件の変異入力を作る"
+  requires 0 <= seed && seed < 2147483648
+  ensures none
+  effects none
+{
+  let s1 = next(seed);
+  let which = pick(s1, 4);
+  let s2 = next(s1);
+  let times = 1 + pick(s2, 3);
+  let mut cur = corpus(which).as_bytes();
+  let mut st = next(s2);
+  let mut i = 0;
+  while i < times {
+    let (m, s) = mutate_once(cur, st);
+    cur = m;
+    st = s;
+    i = i + 1;
+  }
+  return (cur, which, st);
+}
+
+// 取り込みに成功したゾーンについて、書き出し→取り込み→書き出しが変わらないことを確かめる。0 なら成り立つ。
+fn stable(z: &Zone, which: Int) -> Result<Int, ZoneError>
+  intent "取り込んだゾーンの書き出しが、取り込み直しても変わらないことを確かめる"
+  requires 0 <= which && which < 4
+  ensures none
+  effects none
+{
+  if z.record_count > 10000 {
+    return Ok(1);
+  }
+  let t1 = export_zone(&z);
+  let z2 = import_zone(&t1, &origin_of(which), kind_of(which), Some(z.default_ttl))?;
+  let t2 = export_zone(&z2);
+  if t1 != t2 {
+    return Ok(2);
+  }
+  return Ok(0);
+}
+
+// 1 件の入力。戻り値は（不変条件が破れたなら 1、取り込みに成功したなら 1）。
+fn check_input(text: Bytes, which: Int) -> (Int, Int)
+  intent "1 件の入力に対して、不変条件を確かめる"
+  requires 0 <= which && which < 4
+  ensures none
+  effects none
+{
+  return match text.to_string_utf8() {
+    Err(e) => (0, 0),
+    Ok(t) => match import_zone(&t, &origin_of(which), kind_of(which), None) {
+      Err(e2) => (0, 0),
+      Ok(z) => match stable(&z, which) {
+        Ok(k) => (k, 1),
+        Err(e3) => (1, 1),
+      },
+    },
+  };
+}
+
+fn digest_of(count: Int) -> Int
+  intent "最初の count 件の変異入力のダイジェストを返す"
+  requires 0 <= count
+  ensures none
+  effects none
+{
+  let mut h = Sha256.new();
+  let mut sd = 2851;
+  let mut i = 0;
+  while i < count {
+    let (inp, which, s) = make_input(sd);
+    sd = s;
+    let mut framed = Bytes.new();
+    framed.push_u32_be(inp.byte_len());
+    framed.extend(&inp);
+    h.update(&framed);
+    i = i + 1;
+  }
+  let d = h.finalize();
+  let mut acc = 0;
+  let mut k = 0;
+  while k < 7 {
+    acc = acc * 256 + d.get(k).unwrap_or(0);
+    k = k + 1;
+  }
+  return acc;
+}
+
+pub fn digest() -> Int
+  intent "最初の 128 件の変異入力のダイジェスト（SHA-256 の先頭 7 バイト）を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return digest_of(128);
+}
+
+pub fn run() -> Int
+  intent "2,000 件の変異入力を取り込みにかけ、不変条件が破れた件数 × 100000 + 取り込みに成功した件数を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut sd = 2851;
+  let mut bad = 0;
+  let mut ok = 0;
+  let mut i = 0;
+  while i < 2000 {
+    let (inp, which, s) = make_input(sd);
+    sd = s;
+    let (b, o) = check_input(inp, which);
+    bad = bad + b;
+    ok = ok + o;
+    i = i + 1;
+  }
+  return bad * 100000 + ok;
+}

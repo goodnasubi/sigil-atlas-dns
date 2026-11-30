@@ -1,0 +1,455 @@
+// 権威応答（ADR 0073 決定 1・3・7 第 2 段）。復号済みの問い合わせから、応答メッセージを作る。
+// 権威のみ（再帰もキャッシュもしない）。ゾーンの外は REFUSED、ゾーン転送（AXFR・IXFR）は REFUSED、
+// ANY は NOTIMP（増幅を避ける最小の応答。ADR 0073 決定 3）。ゾーン内では、委任（NS による参照）・CNAME の連鎖（最大 8）・
+// ワイルドカード・NXDOMAIN と NODATA の区別（SOA を権威セクションに付ける。TTL は SOA の TTL と最小値の小さい方）を扱う。
+// 名前の照合は大文字小文字を区別しない。応答の所有者名は、問い合わせの名前（CNAME の先では、CNAME が指す名前）の綴りのまま返す。
+// 追加セクションに入れるのは、委任の参照応答の glue（委任先の名前が委任の下にあるときの A・AAAA）だけ。
+
+module dns.respond
+  targets server
+  trust none
+
+use dns.types.Message;
+use dns.types.RData;
+use dns.types.Record;
+use dns.types.new_edns;
+use dns.types.new_header;
+use dns.types.new_message;
+use dns.types.new_record;
+use dns.types.rdata_type;
+use dns.zone.Node;
+use dns.zone.Store;
+use dns.zone.Zone;
+use dns.zone.find_node;
+use dns.zone.is_under;
+use dns.zone.lower;
+use dns.zone.parent;
+
+// 応答の rcode。
+pub fn rcode_noerror() -> Int
+  intent "rcode NOERROR"
+  requires none
+  ensures result == 0
+  effects none
+{
+  return 0;
+}
+
+// 応答の EDNS0 で名乗る UDP ペイロードの大きさ（ADR 0073 決定 2）。
+pub fn edns_payload() -> Int
+  intent "応答の EDNS0 で名乗る UDP ペイロードの大きさ"
+  requires none
+  ensures result == 1232
+  effects none
+{
+  return 1232;
+}
+
+// 応答を組み立てる。AA・RD・オペコード・ID・質問を問い合わせから写し、問い合わせに EDNS があれば OPT を返す。
+fn build(q: &Message, rcode: Int, aa: Bool, ext: Int, answers: List<Record>, authority: List<Record>, additional: List<Record>) -> Message
+  intent "応答メッセージを組み立てる"
+  requires 0 <= rcode && rcode <= 15 && 0 <= ext && ext <= 255
+  ensures none
+  effects none
+{
+  let opcode = q.header.flags / 2048 % 16;
+  let rd = q.header.flags / 256 % 2;
+  let aa_bit = match aa {
+    true => 1024,
+    false => 0,
+  };
+  let flags = 32768 + opcode * 2048 + aa_bit + rd * 256 + rcode;
+  let edns = match q.edns {
+    Some(e) => Some(new_edns(1232, ext, 0, 0, Bytes.new())),
+    None => None,
+  };
+  return new_message(new_header(q.header.id, flags), q.questions.clone(), answers, authority, additional, edns);
+}
+
+fn bare(q: &Message, rcode: Int, aa: Bool) -> Message
+  intent "レコードを持たない応答を作る"
+  requires 0 <= rcode && rcode <= 15
+  ensures none
+  effects none
+{
+  return build(&q, rcode, aa, 0, List.new(), List.new(), List.new());
+}
+
+// 所有者名を差し替えた複製。
+fn with_owner(r: &Record, owner: &Bytes) -> Record
+  intent "レコードの所有者名だけを差し替えた複製を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return new_record(owner.clone(), r.rclass, r.ttl, r.rdata.clone());
+}
+
+// 節にある種別 qtype のレコードを、所有者名を差し替えて out に足す。足した数を返す。
+fn collect_type(n: &Node, qtype: Int, owner: &Bytes, out: &mut List<Record>) -> Int
+  intent "節にある指定した種別のレコードを複製して足す"
+  requires none
+  ensures 0 <= result
+  effects none
+{
+  let mut count = 0;
+  let mut k = 0;
+  while k < n.rrs.len() {
+    match n.rrs.get(k) {
+      Some(r) => {
+        if rdata_type(&r.rdata) == qtype {
+          out.push(with_owner(&r, &owner));
+          count = count + 1;
+        }
+      }
+      None => {}
+    }
+    k = k + 1;
+  }
+  return count;
+}
+
+// 節の CNAME を返す（なければ None）。
+fn find_cname(n: &Node) -> Option<Record>
+  intent "節の CNAME レコードの複製を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut found = None;
+  let mut k = 0;
+  while k < n.rrs.len() {
+    match n.rrs.get(k) {
+      Some(r) => {
+        if rdata_type(&r.rdata) == 5 {
+          found = Some(r.clone());
+        }
+      }
+      None => {}
+    }
+    k = k + 1;
+  }
+  return found;
+}
+
+fn has_ns(n: &Node) -> Bool
+  intent "節に NS があるか"
+  requires none
+  ensures none
+  effects none
+{
+  let mut found = false;
+  let mut k = 0;
+  while k < n.rrs.len() {
+    match n.rrs.get(k) {
+      Some(r) => {
+        if rdata_type(&r.rdata) == 2 {
+          found = true;
+        }
+      }
+      None => {}
+    }
+    k = k + 1;
+  }
+  return found;
+}
+
+// 名前（ゾーンの中）の、起点の直下から名前自身までの祖先のうち、最も浅い委任（NS を持つ節）の番号。なければ -1。
+fn find_cut(z: &Zone, name: &Bytes) -> Int
+  intent "名前の上にある、最も浅い委任の節の番号を返す。なければ -1"
+  requires none
+  ensures none
+  effects none
+{
+  // 名前から起点の直下まで、浅い方を後ろにして集める。
+  let mut chain = List.new();
+  let mut cur = name.clone();
+  while cur.byte_len() > z.origin.byte_len() {
+    chain.push(cur.clone());
+    cur = parent(&cur);
+  }
+  let mut found = 0 - 1;
+  let mut i = chain.len();
+  while found < 0 && i > 0 {
+    i = i - 1;
+    match chain.get(i) {
+      Some(a) => {
+        let idx = find_node(&z, &a);
+        if idx >= 0 {
+          match z.nodes.get(idx) {
+            Some(n) => {
+              if has_ns(&n) {
+                found = idx;
+              }
+            }
+            None => {}
+          }
+        }
+      }
+      None => {}
+    }
+  }
+  return found;
+}
+
+// 否定応答の SOA（TTL は SOA の TTL と最小値の小さい方。RFC 2308）を権威セクションに足す。
+fn push_negative_soa(z: &Zone, authority: &mut List<Record>)
+  intent "否定応答の権威セクションに SOA を足す"
+  requires none
+  ensures none
+  effects none
+{
+  let idx = find_node(&z, &z.origin);
+  if idx >= 0 {
+    match z.nodes.get(idx) {
+      Some(n) => {
+        let mut k = 0;
+        while k < n.rrs.len() {
+          match n.rrs.get(k) {
+            Some(r) => {
+              match r.rdata {
+                RData.Soa(m, rn, serial, refresh, retry, expire, minimum) => {
+                  let ttl = match r.ttl < minimum {
+                    true => r.ttl,
+                    false => minimum,
+                  };
+                  authority.push(new_record(z.origin.clone(), r.rclass, ttl, RData.Soa(m.clone(), rn.clone(), serial, refresh, retry, expire, minimum)));
+                }
+                _ => {}
+              }
+            }
+            None => {}
+          }
+          k = k + 1;
+        }
+      }
+      None => {}
+    }
+  }
+}
+
+// 委任の参照応答: 権威セクションに委任の NS、追加セクションに委任の下にある委任先の A・AAAA を足す。
+fn push_referral(z: &Zone, cut: Int, authority: &mut List<Record>, additional: &mut List<Record>)
+  intent "委任の参照応答の NS と glue を足す"
+  requires 0 <= cut
+  ensures none
+  effects none
+{
+  match z.nodes.get(cut) {
+    Some(n) => {
+      let mut k = 0;
+      while k < n.rrs.len() {
+        match n.rrs.get(k) {
+          Some(r) => {
+            match r.rdata {
+              RData.Ns(target) => {
+                authority.push(with_owner(&r, &n.name));
+                let t = lower(&target);
+                if is_under(&t, &n.name) {
+                  let gi = find_node(&z, &t);
+                  if gi >= 0 {
+                    match z.nodes.get(gi) {
+                      Some(gn) => {
+                        collect_type(&gn, 1, &target, &mut additional);
+                        collect_type(&gn, 28, &target, &mut additional);
+                      }
+                      None => {}
+                    }
+                  }
+                }
+              }
+              _ => {}
+            }
+          }
+          None => {}
+        }
+        k = k + 1;
+      }
+    }
+    None => {}
+  }
+}
+
+// ゾーンの中での検索。戻り値は rcode × 2 + AA（AA なら 1）。CNAME の連鎖が 8 を超えたら SERVFAIL（rcode 2、AA）。
+fn lookup(z: &Zone, qname: &Bytes, qtype: Int, answers: &mut List<Record>, authority: &mut List<Record>, additional: &mut List<Record>) -> Int
+  intent "ゾーンの中で名前と種別を引く。委任・CNAME の連鎖・ワイルドカード・NODATA・NXDOMAIN を扱う"
+  requires none
+  ensures none
+  effects none
+{
+  let mut cur = lower(&qname);
+  let mut owner = qname.clone();
+  let mut hops = 0;
+  let mut done = false;
+  let mut outcome = 1;
+  while !done {
+    let cut = find_cut(&z, &cur);
+    if cut >= 0 {
+      push_referral(&z, cut, &mut authority, &mut additional);
+      outcome = 0;
+      done = true;
+    } else {
+      // 名前の節。なければ、最も近い祖先の下のワイルドカード。
+      let mut src = find_node(&z, &cur);
+      if src < 0 {
+        let mut up = parent(&cur);
+        while up.byte_len() > z.origin.byte_len() && find_node(&z, &up) < 0 {
+          up = parent(&up);
+        }
+        let mut wname = Bytes.new();
+        wname.push(1);
+        wname.push(42);
+        wname.extend(&up);
+        src = find_node(&z, &wname);
+      }
+      if src < 0 {
+        push_negative_soa(&z, &mut authority);
+        outcome = 7;
+        done = true;
+      } else {
+        match z.nodes.get(src) {
+          Some(n) => {
+            let cn = find_cname(&n);
+            match cn {
+              Some(c) => {
+                if qtype == 5 {
+                  answers.push(with_owner(&c, &owner));
+                  outcome = 1;
+                  done = true;
+                } else {
+                  hops = hops + 1;
+                  if hops > 8 {
+                    answers = List.new();
+                    outcome = 5;
+                    done = true;
+                  } else {
+                    answers.push(with_owner(&c, &owner));
+                    match c.rdata {
+                      RData.Cname(target) => {
+                        let t = lower(&target);
+                        if is_under(&t, &z.origin) {
+                          cur = t;
+                          owner = target.clone();
+                        } else {
+                          outcome = 1;
+                          done = true;
+                        }
+                      }
+                      _ => {
+                        outcome = 5;
+                        done = true;
+                      }
+                    }
+                  }
+                }
+              }
+              None => {
+                let count = collect_type(&n, qtype, &owner, &mut answers);
+                if count == 0 {
+                  push_negative_soa(&z, &mut authority);
+                }
+                outcome = 1;
+                done = true;
+              }
+            }
+          }
+          None => {
+            outcome = 5;
+            done = true;
+          }
+        }
+      }
+    }
+  }
+  return outcome;
+}
+
+// 起点が問い合わせの名前の祖先（または同じ）で、最も長いゾーンの番号。なければ -1。
+fn find_zone(s: &Store, name: &Bytes) -> Int
+  intent "問い合わせの名前に最も長く一致する起点のゾーンを探す"
+  requires none
+  ensures none
+  effects none
+{
+  let lname = lower(&name);
+  let mut best = 0 - 1;
+  let mut best_len = 0 - 1;
+  let mut k = 0;
+  while k < s.zones.len() {
+    match s.zones.get(k) {
+      Some(z) => {
+        if z.origin.byte_len() > best_len && is_under(&lname, &z.origin) {
+          best = k;
+          best_len = z.origin.byte_len();
+        }
+      }
+      None => {}
+    }
+    k = k + 1;
+  }
+  return best;
+}
+
+// 復号済みの問い合わせに答える。
+//   応答の QR 付きの問い合わせ・質問が 1 つでない・種別 OPT の質問は FORMERR（1）。
+//   OPCODE が QUERY 以外・種別 MAILA・MAILB・ANY は NOTIMP（4）。ANY はゾーンを引く前に答える。
+//   クラスが IN 以外・ゾーン転送（AXFR・IXFR）・ゾーンの外は REFUSED（5）。
+//   問い合わせの EDNS の版が 0 以外なら、BADVERS（拡張 rcode 1・rcode 0）。
+pub fn respond(s: &Store, q: &Message) -> Message
+  intent "問い合わせに権威として答える"
+  requires none
+  ensures none
+  effects none
+{
+  if q.header.flags / 32768 % 2 == 1 {
+    return bare(&q, 1, false);
+  }
+  if q.header.flags / 2048 % 16 != 0 {
+    return bare(&q, 4, false);
+  }
+  if q.questions.len() != 1 {
+    return bare(&q, 1, false);
+  }
+  let version = match q.edns {
+    Some(e) => e.version,
+    None => 0,
+  };
+  if version != 0 {
+    return build(&q, 0, false, 1, List.new(), List.new(), List.new());
+  }
+  let mut qname = Bytes.new();
+  let mut qtype = 0;
+  let mut qclass = 0;
+  match q.questions.get(0) {
+    Some(question) => {
+      qname = question.name.clone();
+      qtype = question.qtype;
+      qclass = question.qclass;
+    }
+    None => {}
+  }
+  if qtype == 41 {
+    return bare(&q, 1, false);
+  }
+  if qtype == 253 || qtype == 254 || qtype == 255 {
+    return bare(&q, 4, false);
+  }
+  if qclass != 1 || qtype == 251 || qtype == 252 {
+    return bare(&q, 5, false);
+  }
+  let zi = find_zone(&s, &qname);
+  if zi < 0 {
+    return bare(&q, 5, false);
+  }
+  let mut answers = List.new();
+  let mut authority = List.new();
+  let mut additional = List.new();
+  let mut outcome = 5;
+  match s.zones.get(zi) {
+    Some(z) => {
+      outcome = lookup(&z, &qname, qtype, &mut answers, &mut authority, &mut additional);
+    }
+    None => {}
+  }
+  return build(&q, outcome / 2, outcome % 2 == 1, 0, answers, authority, additional);
+}

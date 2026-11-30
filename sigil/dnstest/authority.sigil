@@ -1,0 +1,756 @@
+// 権威応答の試験（ADR 0073 決定 7 第 2 段の完了条件）。既知の問い合わせと期待応答の表。
+// `AA`・`NXDOMAIN`・`NODATA`・CNAME の連鎖・ワイルドカード・委任の各場合と、ゾーンの外・ANY・ゾーン転送・EDNS などを、
+// 応答メッセージ全体（フラグ・各セクション）が期待どおりであることで確かめる。`run` は 0 か、最初に落ちた番号を返す。
+
+module dnstest.authority
+  targets server
+  trust none
+
+use dns.decode.decode_message;
+use dns.encode.encode_message;
+use dns.respond.respond;
+use dns.types.Edns;
+use dns.types.Message;
+use dns.types.RData;
+use dns.types.Record;
+use dns.types.WireError;
+use dns.types.new_edns;
+use dns.types.new_header;
+use dns.types.new_message;
+use dns.types.new_question;
+use dns.types.new_record;
+use dns.zone.Store;
+use dnstest.support.hex;
+use dnstest.support.name;
+use dnstest.zonedata.example_store;
+
+fn ip4(a: Int, b: Int, c: Int, d: Int) -> Int
+  intent "IPv4 アドレスを 32 ビットの整数にする"
+  requires 0 <= a && a <= 255 && 0 <= b && b <= 255 && 0 <= c && c <= 255 && 0 <= d && d <= 255
+  ensures none
+  effects none
+{
+  return a * 16777216 + b * 65536 + c * 256 + d;
+}
+
+fn l0() -> List<Record>
+  intent "空のレコードの並び"
+  requires none
+  ensures none
+  effects none
+{
+  return List.new();
+}
+
+fn l1(a: Record) -> List<Record>
+  intent "レコード 1 つの並び"
+  requires none
+  ensures none
+  effects none
+{
+  let mut l = List.new();
+  l.push(a);
+  return l;
+}
+
+fn l2(a: Record, b: Record) -> List<Record>
+  intent "レコード 2 つの並び"
+  requires none
+  ensures none
+  effects none
+{
+  let mut l = List.new();
+  l.push(a);
+  l.push(b);
+  return l;
+}
+
+fn l3(a: Record, b: Record, c: Record) -> List<Record>
+  intent "レコード 3 つの並び"
+  requires none
+  ensures none
+  effects none
+{
+  let mut l = List.new();
+  l.push(a);
+  l.push(b);
+  l.push(c);
+  return l;
+}
+
+fn l4(a: Record, b: Record, c: Record, d: Record) -> List<Record>
+  intent "レコード 4 つの並び"
+  requires none
+  ensures none
+  effects none
+{
+  let mut l = l3(a, b, c);
+  l.push(d);
+  return l;
+}
+
+fn ra(owner: &String, ttl: Int, addr: Int) -> Record
+  intent "A レコード"
+  requires none
+  ensures none
+  effects none
+{
+  return new_record(name(&owner), 1, ttl, RData.A(addr));
+}
+
+fn raaaa(owner: &String, ttl: Int, h: &String) -> Record
+  intent "AAAA レコード（16 進の文字列から）"
+  requires none
+  ensures none
+  effects none
+{
+  return new_record(name(&owner), 1, ttl, RData.Aaaa(hex(&h)));
+}
+
+fn rcname(owner: &String, ttl: Int, target: &String) -> Record
+  intent "CNAME レコード"
+  requires none
+  ensures none
+  effects none
+{
+  return new_record(name(&owner), 1, ttl, RData.Cname(name(&target)));
+}
+
+fn rns(owner: &String, ttl: Int, target: &String) -> Record
+  intent "NS レコード"
+  requires none
+  ensures none
+  effects none
+{
+  return new_record(name(&owner), 1, ttl, RData.Ns(name(&target)));
+}
+
+fn rtxt(owner: &String, ttl: Int, s: &String) -> Record
+  intent "TXT レコード（文字列 1 つ）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut strings = List.new();
+  strings.push(s.as_bytes());
+  return new_record(name(&owner), 1, ttl, RData.Txt(strings));
+}
+
+fn rsoa(owner: &String, ttl: Int, mname: &String, rname: &String, serial: Int, minimum: Int) -> Record
+  intent "SOA レコード（更新間隔などは試験ゾーンの値）"
+  requires none
+  ensures none
+  effects none
+{
+  return new_record(name(&owner), 1, ttl, RData.Soa(name(&mname), name(&rname), serial, 7200, 900, 1209600, minimum));
+}
+
+// example.com の否定応答の SOA（TTL は SOA の 3600 と最小値 300 の小さい方の 300）。
+fn neg_example() -> Record
+  intent "example.com の否定応答に付く SOA"
+  requires none
+  ensures none
+  effects none
+{
+  return rsoa(&"example.com", 300, &"ns1.example.com", &"hostmaster.example.com", 2026120101, 300);
+}
+
+fn query(id: Int, flags: Int, qname: &String, qtype: Int, qclass: Int, edns: Option<Edns>) -> Message
+  intent "問い合わせを組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  let mut qs = List.new();
+  qs.push(new_question(name(&qname), qtype, qclass));
+  return new_message(new_header(id, flags), qs, List.new(), List.new(), List.new(), edns);
+}
+
+fn expected(id: Int, flags: Int, qname: &String, qtype: Int, qclass: Int, an: List<Record>, ns: List<Record>, ar: List<Record>, edns: Option<Edns>) -> Message
+  intent "期待する応答を組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  let mut qs = List.new();
+  qs.push(new_question(name(&qname), qtype, qclass));
+  return new_message(new_header(id, flags), qs, an, ns, ar, edns);
+}
+
+// 応答が期待と（非圧縮の符号化で）一致し、圧縮して復号し直しても変わらないことを確かめる。0 なら通った、1 は不一致、2 は符号化・復号の失敗。
+fn same_inner(s: &Store, q: &Message, want: &Message) -> Result<Int, WireError>
+  intent "応答と期待を、符号化したバイト列で比べる"
+  requires none
+  ensures none
+  effects none
+{
+  let got = respond(&s, &q);
+  let a = encode_message(&got, false)?;
+  let b = encode_message(&want, false)?;
+  if a != b {
+    return Ok(1);
+  }
+  let packed = encode_message(&got, true)?;
+  let back = decode_message(&packed)?;
+  if encode_message(&back, false)? != b {
+    return Ok(3);
+  }
+  return Ok(0);
+}
+
+// 試験 1 件。id は失敗したときに返す番号。
+fn judge(id: Int, s: &Store, q: Message, want: Message) -> Int
+  intent "問い合わせに対する応答が期待どおりかを確かめる。0 なら通った、そうでなければ id"
+  requires none
+  ensures none
+  effects none
+{
+  return match same_inner(&s, &q, &want) {
+    Ok(k) => match k {
+      0 => 0,
+      _ => id,
+    },
+    Err(e) => id,
+  };
+}
+
+// 通常の問い合わせ（RD 付き）への、通常の応答。rcode と AA は引数。
+fn std_case(id: Int, s: &Store, qname: &String, qtype: Int, rcode: Int, aa: Bool, an: List<Record>, ns: List<Record>, ar: List<Record>) -> Int
+  intent "RD 付きの通常の問い合わせと、その期待応答の 1 件"
+  requires 0 <= rcode && rcode <= 15
+  ensures none
+  effects none
+{
+  let aa_bit = match aa {
+    true => 1024,
+    false => 0,
+  };
+  let q = query(id, 256, &qname, qtype, 1, None);
+  let want = expected(id, 32768 + aa_bit + 256 + rcode, &qname, qtype, 1, an, ns, ar, None);
+  return judge(id, &s, q, want);
+}
+
+// ゾーン内の基本: AA・CNAME の連鎖・NODATA・NXDOMAIN・空の非終端。
+fn basic_cases(s: &Store) -> Int
+  intent "ゾーン内の基本の応答の表"
+  requires none
+  ensures none
+  effects none
+{
+  let www = "www.example.com";
+  let web = "web.example.com";
+  // 1: 直接の A。
+  let mut r = std_case(1, &s, &web, 1, 0, true, l1(ra(&web, 300, ip4(192, 0, 2, 10))), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  // 2: CNAME の先の A（CNAME → A の順）。
+  r = std_case(2, &s, &www, 1, 0, true, l2(rcname(&www, 300, &web), ra(&web, 300, ip4(192, 0, 2, 10))), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  // 3: 問い合わせの名前の綴りは、そのまま返す（CNAME の先は、ゾーンの綴り）。
+  let upper = "WWW.Example.COM";
+  r = std_case(3, &s, &upper, 1, 0, true, l2(rcname(&upper, 300, &web), ra(&web, 300, ip4(192, 0, 2, 10))), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  // 4: AAAA・TXT（文字列 2 つ）・MX・SRV・CAA・SOA・NS。
+  r = std_case(4, &s, &web, 28, 0, true, l1(raaaa(&web, 300, &"20010db8000000000000000000000010")), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  let mut two = List.new();
+  two.push("hello".as_bytes());
+  two.push("world".as_bytes());
+  r = std_case(5, &s, &web, 16, 0, true, l1(new_record(name(&web), 1, 300, RData.Txt(two))), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  let apex = "example.com";
+  r = std_case(6, &s, &apex, 15, 0, true, l1(new_record(name(&apex), 1, 300, RData.Mx(10, name(&"mail.example.com")))), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  r = std_case(7, &s, &apex, 2, 0, true, l2(rns(&apex, 300, &"ns1.example.com"), rns(&apex, 300, &"ns2.example.com")), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  r = std_case(8, &s, &apex, 6, 0, true, l1(rsoa(&apex, 3600, &"ns1.example.com", &"hostmaster.example.com", 2026120101, 300)), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  let srv = "_sip._tcp.example.com";
+  r = std_case(9, &s, &srv, 33, 0, true, l1(new_record(name(&srv), 1, 300, RData.Srv(10, 60, 5060, name(&"sip.example.com")))), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  let cas = "cas.example.com";
+  r = std_case(10, &s, &cas, 257, 0, true, l1(new_record(name(&cas), 1, 300, RData.Caa(0, "issue".as_bytes(), "ca.example".as_bytes()))), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  // 11: NODATA（名前はあるが、その種別がない）。NOERROR で、権威セクションに SOA。
+  r = std_case(11, &s, &web, 15, 0, true, l0(), l1(neg_example()), l0());
+  if r != 0 {
+    return r;
+  }
+  // 12: NXDOMAIN。
+  let nothere = "nothere.example.com";
+  r = std_case(12, &s, &nothere, 1, 3, true, l0(), l1(neg_example()), l0());
+  if r != 0 {
+    return r;
+  }
+  // 13: 空の非終端（deep.name.here の祖先 name.here・here）は NODATA。その下の別の名前は NXDOMAIN。
+  r = std_case(13, &s, &"deep.name.here.example.com", 1, 0, true, l1(ra(&"deep.name.here.example.com", 300, ip4(192, 0, 2, 1))), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  r = std_case(14, &s, &"name.here.example.com", 1, 0, true, l0(), l1(neg_example()), l0());
+  if r != 0 {
+    return r;
+  }
+  r = std_case(15, &s, &"here.example.com", 1, 0, true, l0(), l1(neg_example()), l0());
+  if r != 0 {
+    return r;
+  }
+  r = std_case(16, &s, &"x.name.here.example.com", 1, 3, true, l0(), l1(neg_example()), l0());
+  if r != 0 {
+    return r;
+  }
+  r = std_case(17, &s, &"_tcp.example.com", 1, 0, true, l0(), l1(neg_example()), l0());
+  if r != 0 {
+    return r;
+  }
+  // 18: NXDOMAIN と NODATA の SOA の TTL は、SOA の TTL（3600）と最小値（300）の小さい方（300）。
+  return 0;
+}
+
+// CNAME の連鎖: 長さ・ゾーンの外への CNAME・ループ・CNAME を直接引く。
+fn cname_cases(s: &Store) -> Int
+  intent "CNAME の連鎖の応答の表"
+  requires none
+  ensures none
+  effects none
+{
+  let web = "web.example.com";
+  let a = "a.example.com";
+  // 21: a → b → c → web → A（3 回の CNAME）。
+  let mut r = std_case(21, &s, &a, 1, 0, true, l4(rcname(&a, 300, &"b.example.com"), rcname(&"b.example.com", 300, &"c.example.com"), rcname(&"c.example.com", 300, &web), ra(&web, 300, ip4(192, 0, 2, 10))), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  // 22: CNAME を直接引くと、連鎖をたどらない。
+  r = std_case(22, &s, &a, 5, 0, true, l1(rcname(&a, 300, &"b.example.com")), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  // 23: CNAME の先が NODATA（web に MX がない）: CNAME は返し、SOA を付ける。
+  r = std_case(23, &s, &"www.example.com", 15, 0, true, l1(rcname(&"www.example.com", 300, &web)), l1(neg_example()), l0());
+  if r != 0 {
+    return r;
+  }
+  // 24: ゾーンの外への CNAME は、CNAME だけを返す。
+  r = std_case(24, &s, &"ext.example.com", 1, 0, true, l1(rcname(&"ext.example.com", 300, &"target.example.net")), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  // 25: ループ（loop1 → loop2 → loop1）は SERVFAIL（rcode 2）。
+  r = std_case(25, &s, &"loop1.example.com", 1, 2, true, l0(), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  // 26: CNAME が 8 回までは通り、9 回で SERVFAIL。
+  let mut chain = l0();
+  chain.push(rcname(&"ch1.example.com", 300, &"ch2.example.com"));
+  chain.push(rcname(&"ch2.example.com", 300, &"ch3.example.com"));
+  chain.push(rcname(&"ch3.example.com", 300, &"ch4.example.com"));
+  chain.push(rcname(&"ch4.example.com", 300, &"ch5.example.com"));
+  chain.push(rcname(&"ch5.example.com", 300, &"ch6.example.com"));
+  chain.push(rcname(&"ch6.example.com", 300, &"ch7.example.com"));
+  chain.push(rcname(&"ch7.example.com", 300, &"ch8.example.com"));
+  chain.push(rcname(&"ch8.example.com", 300, &"ch9.example.com"));
+  chain.push(ra(&"ch9.example.com", 300, ip4(192, 0, 2, 9)));
+  r = std_case(26, &s, &"ch1.example.com", 1, 0, true, chain, l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  r = std_case(27, &s, &"lg1.example.com", 1, 2, true, l0(), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  return 0;
+}
+
+// ワイルドカード。
+fn wildcard_cases(s: &Store) -> Int
+  intent "ワイルドカードの応答の表"
+  requires none
+  ensures none
+  effects none
+{
+  let foo = "foo.wild.example.com";
+  // 31: 存在しない名前にワイルドカードの A を合成する（所有者は問い合わせの名前）。
+  let mut r = std_case(31, &s, &foo, 1, 0, true, l1(ra(&foo, 300, ip4(192, 0, 2, 99))), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  r = std_case(32, &s, &foo, 16, 0, true, l1(rtxt(&foo, 300, &"wild")), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  // 33: ワイルドカードにその種別がなければ NODATA。
+  r = std_case(33, &s, &foo, 15, 0, true, l0(), l1(neg_example()), l0());
+  if r != 0 {
+    return r;
+  }
+  // 34: 間に存在しない名前（c.wild）があっても、最も近い祖先（wild）の下のワイルドカードが合う。
+  let deep = "a.c.wild.example.com";
+  r = std_case(34, &s, &deep, 1, 0, true, l1(ra(&deep, 300, ip4(192, 0, 2, 99))), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  // 35: wild 自身は存在する名前（ワイルドカードの祖先）なので NODATA。ワイルドカードは合わない。
+  r = std_case(35, &s, &"wild.example.com", 1, 0, true, l0(), l1(neg_example()), l0());
+  if r != 0 {
+    return r;
+  }
+  // 36: ワイルドカード自身の名前を引くと、レコードそのもの。
+  r = std_case(36, &s, &"*.wild.example.com", 1, 0, true, l1(ra(&"*.wild.example.com", 300, ip4(192, 0, 2, 99))), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  // 37: ワイルドカードが CNAME のとき、CNAME を合成して先をたどる。
+  let x = "x.wc.example.com";
+  r = std_case(37, &s, &x, 1, 0, true, l2(rcname(&x, 300, &"web.example.com"), ra(&"web.example.com", 300, ip4(192, 0, 2, 10))), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  // 39: 存在する名前（exists.wild は TXT だけを持つ）には展開しない。A は NODATA で、ワイルドカードの A は返らない。
+  r = std_case(39, &s, &"exists.wild.example.com", 1, 0, true, l0(), l1(neg_example()), l0());
+  if r != 0 {
+    return r;
+  }
+  r = std_case(40, &s, &"exists.wild.example.com", 16, 0, true, l1(rtxt(&"exists.wild.example.com", 300, &"here")), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  // 45: RFC 4592。x.b.wild が存在すると b.wild は空の非終端で、a.b.wild の最も近い祖先は b.wild になる。
+  // その下のワイルドカード（*.b.wild）はないので、*.wild は合わず NXDOMAIN。b.wild 自身は NODATA。
+  r = std_case(45, &s, &"a.b.wild.example.com", 1, 3, true, l0(), l1(neg_example()), l0());
+  if r != 0 {
+    return r;
+  }
+  r = std_case(46, &s, &"b.wild.example.com", 1, 0, true, l0(), l1(neg_example()), l0());
+  if r != 0 {
+    return r;
+  }
+  // 38: ワイルドカードがない場所の存在しない名前は NXDOMAIN。
+  r = std_case(38, &s, &"x.cas.example.com", 1, 3, true, l0(), l1(neg_example()), l0());
+  if r != 0 {
+    return r;
+  }
+  return 0;
+}
+
+// 委任（NS による参照応答）。
+fn delegation_cases(s: &Store) -> Int
+  intent "委任の参照応答の表"
+  requires none
+  ensures none
+  effects none
+{
+  let sub = "sub.example.com";
+  let ns_set = l2(rns(&sub, 300, &"ns.sub.example.com"), rns(&sub, 300, &"ns9.other.net"));
+  let glue = l2(ra(&"ns.sub.example.com", 300, ip4(192, 0, 2, 77)), raaaa(&"ns.sub.example.com", 300, &"20010db8000000000000000000000077"));
+  // 41: 委任の名前そのものの A は、参照応答（AA なし、権威セクションに NS、追加セクションに glue）。
+  let mut r = std_case(41, &s, &sub, 1, 0, false, l0(), ns_set, glue);
+  if r != 0 {
+    return r;
+  }
+  // 42: 委任の下の名前（存在しない名前・glue の名前）も参照応答。
+  r = std_case(42, &s, &"host.sub.example.com", 1, 0, false, l0(), l2(rns(&sub, 300, &"ns.sub.example.com"), rns(&sub, 300, &"ns9.other.net")), l2(ra(&"ns.sub.example.com", 300, ip4(192, 0, 2, 77)), raaaa(&"ns.sub.example.com", 300, &"20010db8000000000000000000000077")));
+  if r != 0 {
+    return r;
+  }
+  r = std_case(43, &s, &"ns.sub.example.com", 1, 0, false, l0(), l2(rns(&sub, 300, &"ns.sub.example.com"), rns(&sub, 300, &"ns9.other.net")), l2(ra(&"ns.sub.example.com", 300, ip4(192, 0, 2, 77)), raaaa(&"ns.sub.example.com", 300, &"20010db8000000000000000000000077")));
+  if r != 0 {
+    return r;
+  }
+  // 44: 委任の名前の NS を引いても、参照応答（自分が権威を持たない）。
+  r = std_case(44, &s, &sub, 2, 0, false, l0(), l2(rns(&sub, 300, &"ns.sub.example.com"), rns(&sub, 300, &"ns9.other.net")), l2(ra(&"ns.sub.example.com", 300, ip4(192, 0, 2, 77)), raaaa(&"ns.sub.example.com", 300, &"20010db8000000000000000000000077")));
+  if r != 0 {
+    return r;
+  }
+  // 45: 起点自身の NS は委任ではなく、権威の答え（case 7 と同じ）。
+  return 0;
+}
+
+// 拒否・未対応・不正な問い合わせ。
+fn refusal_cases(s: &Store) -> Int
+  intent "REFUSED・NOTIMP・FORMERR・ANY・EDNS の応答の表"
+  requires none
+  ensures none
+  effects none
+{
+  // 51: ゾーンの外は REFUSED（rcode 5、AA なし）。
+  let mut r = std_case(51, &s, &"example.org", 1, 5, false, l0(), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  r = std_case(52, &s, &"com", 1, 5, false, l0(), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  r = std_case(53, &s, &".", 2, 5, false, l0(), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  // 54: ゾーン転送（AXFR 252・IXFR 251）は REFUSED。
+  r = std_case(54, &s, &"example.com", 252, 5, false, l0(), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  r = std_case(55, &s, &"example.com", 251, 5, false, l0(), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  // 56: ANY は NOTIMP（rcode 4、AA なし）。名前が存在するか・委任の下か・ゾーンの外かによらない（増幅を避ける）。
+  r = std_case(56, &s, &"www.example.com", 255, 4, false, l0(), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  r = std_case(57, &s, &"nothere.example.com", 255, 4, false, l0(), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  r = std_case(58, &s, &"host.sub.example.com", 255, 4, false, l0(), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  r = std_case(59, &s, &"example.org", 255, 4, false, l0(), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  // 60: クラスが IN 以外は REFUSED（応答の質問は元のまま）。
+  let q60 = query(60, 256, &"example.com", 1, 3, None);
+  let w60 = expected(60, 32768 + 256 + 5, &"example.com", 1, 3, l0(), l0(), l0(), None);
+  r = judge(60, &s, q60, w60);
+  if r != 0 {
+    return r;
+  }
+  // 61: OPCODE が QUERY 以外（4 = NOTIFY）は NOTIMP。OPCODE と RD を写す。
+  let q61 = query(61, 4 * 2048 + 256, &"example.com", 1, 1, None);
+  let w61 = expected(61, 32768 + 4 * 2048 + 256 + 4, &"example.com", 1, 1, l0(), l0(), l0(), None);
+  r = judge(61, &s, q61, w61);
+  if r != 0 {
+    return r;
+  }
+  // 62: 応答（QR 付き）を問い合わせとして受けたら FORMERR。
+  let q62 = query(62, 32768 + 256, &"example.com", 1, 1, None);
+  let w62 = expected(62, 32768 + 256 + 1, &"example.com", 1, 1, l0(), l0(), l0(), None);
+  r = judge(62, &s, q62, w62);
+  if r != 0 {
+    return r;
+  }
+  // 63: 質問が 2 つ・0 個は FORMERR。
+  let mut two_qs = List.new();
+  two_qs.push(new_question(name(&"example.com"), 1, 1));
+  two_qs.push(new_question(name(&"example.org"), 1, 1));
+  let q63 = new_message(new_header(63, 256), two_qs.clone(), l0(), l0(), l0(), None);
+  let w63 = new_message(new_header(63, 32768 + 256 + 1), two_qs, l0(), l0(), l0(), None);
+  r = judge(63, &s, q63, w63);
+  if r != 0 {
+    return r;
+  }
+  let q64 = new_message(new_header(64, 256), List.new(), l0(), l0(), l0(), None);
+  let w64 = new_message(new_header(64, 32768 + 256 + 1), List.new(), l0(), l0(), l0(), None);
+  r = judge(64, &s, q64, w64);
+  if r != 0 {
+    return r;
+  }
+  // 65: 質問の種別が OPT（41）は FORMERR。MAILA・MAILB（253・254）は NOTIMP。
+  r = std_case(65, &s, &"example.com", 41, 1, false, l0(), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  r = std_case(66, &s, &"example.com", 253, 4, false, l0(), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  r = std_case(67, &s, &"example.com", 254, 4, false, l0(), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  // 68: RD が 0 の問い合わせには、RD 0 で答える。
+  let q68 = query(68, 0, &"web.example.com", 1, 1, None);
+  let w68 = expected(68, 32768 + 1024, &"web.example.com", 1, 1, l1(ra(&"web.example.com", 300, ip4(192, 0, 2, 10))), l0(), l0(), None);
+  r = judge(68, &s, q68, w68);
+  if r != 0 {
+    return r;
+  }
+  // 69: EDNS0（版 0）があれば、応答にも OPT（UDP 1232）を返す。ないときは返さない。
+  let q69 = query(69, 256, &"web.example.com", 1, 1, Some(new_edns(4096, 0, 0, 0, Bytes.new())));
+  let w69 = expected(69, 32768 + 1024 + 256, &"web.example.com", 1, 1, l1(ra(&"web.example.com", 300, ip4(192, 0, 2, 10))), l0(), l0(), Some(new_edns(1232, 0, 0, 0, Bytes.new())));
+  r = judge(69, &s, q69, w69);
+  if r != 0 {
+    return r;
+  }
+  // 70: EDNS0 の版が 1 以上なら BADVERS（拡張 rcode 1・rcode 0）。回答は付けない。
+  let q70 = query(70, 256, &"web.example.com", 1, 1, Some(new_edns(4096, 0, 1, 0, Bytes.new())));
+  let w70 = expected(70, 32768 + 256, &"web.example.com", 1, 1, l0(), l0(), l0(), Some(new_edns(1232, 1, 0, 0, Bytes.new())));
+  r = judge(70, &s, q70, w70);
+  if r != 0 {
+    return r;
+  }
+  // 71: EDNS0 つきの NXDOMAIN。
+  let q71 = query(71, 256, &"nothere.example.com", 1, 1, Some(new_edns(512, 0, 0, 32768, Bytes.new())));
+  let w71 = expected(71, 32768 + 1024 + 256 + 3, &"nothere.example.com", 1, 1, l0(), l1(neg_example()), l0(), Some(new_edns(1232, 0, 0, 0, Bytes.new())));
+  r = judge(71, &s, q71, w71);
+  if r != 0 {
+    return r;
+  }
+  return 0;
+}
+
+// 2 つのゾーン: 最も長い起点のゾーンが答える。子のゾーンの否定応答の SOA の TTL は、SOA の TTL（30）と最小値（300）の小さい方（30）。
+fn multi_zone_cases(s: &Store) -> Int
+  intent "複数ゾーンの応答の表"
+  requires none
+  ensures none
+  effects none
+{
+  let mut r = std_case(81, &s, &"host.corp.example.com", 1, 0, true, l1(ra(&"host.corp.example.com", 60, ip4(192, 0, 2, 150))), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  r = std_case(82, &s, &"nope.corp.example.com", 1, 3, true, l0(), l1(rsoa(&"corp.example.com", 30, &"ns.corp.example.com", &"hostmaster.corp.example.com", 1, 300)), l0());
+  if r != 0 {
+    return r;
+  }
+  // 83: 起点の綴りが違っても（大文字小文字を区別しない）子のゾーンが答える。応答の名前は問い合わせの綴り。
+  let upper = "HOST.CORP.EXAMPLE.COM";
+  r = std_case(83, &s, &upper, 1, 0, true, l1(ra(&upper, 60, ip4(192, 0, 2, 150))), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  // 84: 子のゾーンの起点の NS は権威の答え。
+  r = std_case(84, &s, &"corp.example.com", 2, 0, true, l1(rns(&"corp.example.com", 60, &"ns.corp.example.com")), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  return 0;
+}
+
+// 内部ゾーン（決定 4）: 既定の TTL は 30 秒。起点の `internal` 自身と、別の内部の名前は、ゾーンがないので REFUSED。
+fn internal_cases(s: &Store) -> Int
+  intent "内部ゾーンの応答の表"
+  requires none
+  ensures none
+  effects none
+{
+  let mut r = std_case(95, &s, &"sigix.sigil.internal", 1, 0, true, l1(ra(&"sigix.sigil.internal", 30, ip4(10, 0, 0, 2))), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  r = std_case(96, &s, &"sigix.sigil.internal", 28, 0, true, l1(raaaa(&"sigix.sigil.internal", 30, &"fd000000000000000000000000000002")), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  // 否定応答の SOA の TTL は、SOA の TTL（既定の 30）と最小値（300）の小さい方。
+  r = std_case(97, &s, &"nothere.sigil.internal", 1, 3, true, l0(), l1(rsoa(&"sigil.internal", 30, &"ns.sigil.internal", &"hostmaster.sigil.internal", 1, 300)), l0());
+  if r != 0 {
+    return r;
+  }
+  r = std_case(98, &s, &"internal", 1, 5, false, l0(), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  r = std_case(99, &s, &"other.internal", 1, 5, false, l0(), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  return 0;
+}
+
+// ワイヤー形式に符号化した問い合わせを復号して応答しても、元の問い合わせへの応答と同じになる。
+fn wire_inner(s: &Store) -> Result<Int, WireError>
+  intent "ワイヤー形式の問い合わせから復号して応答する往復を確かめる"
+  requires none
+  ensures none
+  effects none
+{
+  let q = query(900, 256, &"WWW.example.com", 1, 1, Some(new_edns(1232, 0, 0, 0, Bytes.new())));
+  let wire = encode_message(&q, true)?;
+  let back = decode_message(&wire)?;
+  let a = encode_message(&respond(&s, &q), false)?;
+  let b = encode_message(&respond(&s, &back), false)?;
+  if a != b {
+    return Ok(1);
+  }
+  return Ok(0);
+}
+
+fn wire_case(s: &Store) -> Int
+  intent "ワイヤー形式の往復の試験。0 なら通った"
+  requires none
+  ensures none
+  effects none
+{
+  return match wire_inner(&s) {
+    Ok(k) => match k {
+      0 => 0,
+      _ => 900,
+    },
+    Err(e) => 901,
+  };
+}
+
+pub fn run() -> Int
+  intent "権威応答の試験をすべて実行し、0 か最初に落ちた番号を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return match example_store() {
+    Ok(s) => run_all(&s),
+    Err(e) => 1000000,
+  };
+}
+
+fn run_all(s: &Store) -> Int
+  intent "各表を順に実行する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut r = basic_cases(&s);
+  if r != 0 {
+    return r;
+  }
+  r = cname_cases(&s);
+  if r != 0 {
+    return r;
+  }
+  r = wildcard_cases(&s);
+  if r != 0 {
+    return r;
+  }
+  r = delegation_cases(&s);
+  if r != 0 {
+    return r;
+  }
+  r = refusal_cases(&s);
+  if r != 0 {
+    return r;
+  }
+  r = multi_zone_cases(&s);
+  if r != 0 {
+    return r;
+  }
+  r = internal_cases(&s);
+  if r != 0 {
+    return r;
+  }
+  return wire_case(&s);
+}

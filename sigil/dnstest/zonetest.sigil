@@ -1,0 +1,1007 @@
+// ゾーンモデル・ゾーンファイルの試験（ADR 0073 決定 7 第 2 段の完了条件）。
+// 取り込み・書き出しの往復、書き方の揺れ（相対名・省略・括弧・エスケープ）、拒否する入力と失敗の種類・行番号、
+// 上限（ゾーン 64・レコード 10,000・名前 253 バイト・ラベル 63 バイト・TXT の文字列 255 バイト・取り込み 4 MiB）を確かめる。
+// `run` は 0 か、最初に落ちた番号を返す。
+
+module dnstest.zonetest
+  targets server
+  trust none
+
+use dns.name.from_dotted;
+use dns.types.RData;
+use dns.zone.Zone;
+use dns.zone.ZoneError;
+use dns.zone.ZoneKind;
+use dns.zone.store_add_zone;
+use dns.zone.store_new;
+use dns.zone.zone_add;
+use dns.zone.zone_error_code;
+use dns.zone.zone_error_line;
+use dns.zone.zone_new;
+use dns.zone.zone_set_default_ttl;
+use dns.zonefile.export_zone;
+use dns.zonefile.import_zone;
+use dnstest.support.hex;
+use dnstest.zonedata.corp_origin;
+use dnstest.zonedata.corp_text;
+use dnstest.zonedata.example_origin;
+use dnstest.zonedata.example_text;
+
+fn dn(s: &String) -> Bytes
+  intent "点区切りの名前をワイヤー形式にする（不正なら空）"
+  requires none
+  ensures none
+  effects none
+{
+  return from_dotted(&s).unwrap_or(Bytes.new());
+}
+
+fn rep(byte: Int, n: Int) -> Bytes
+  intent "同じバイトを n 個並べる"
+  requires 0 <= byte && byte <= 255 && 0 <= n
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  let mut i = 0;
+  while i < n {
+    b.push(byte);
+    i = i + 1;
+  }
+  return b;
+}
+
+fn text_of(b: Bytes) -> String
+  intent "ASCII のバイト列を文字列にする"
+  requires none
+  ensures none
+  effects none
+{
+  return b.to_string_utf8().unwrap_or("");
+}
+
+fn org() -> Bytes
+  intent "起点 example.org"
+  requires none
+  ensures none
+  effects none
+{
+  return dn(&"example.org");
+}
+
+// 取り込みが、指定した失敗（種類・行番号）で終わることを確かめる。行を持たない失敗の行は 0。
+fn err_case(id: Int, text: &String, code: Int, line: Int) -> Int
+  intent "取り込みが指定した失敗で終わることを確かめる"
+  requires none
+  ensures none
+  effects none
+{
+  return match import_zone(&text, &org(), ZoneKind.Public, Some(300)) {
+    Ok(z) => id,
+    Err(e) => match zone_error_code(&e) == code && zone_error_line(&e) == line {
+      true => 0,
+      false => id,
+    },
+  };
+}
+
+// 取り込みが成功し、レコード数が期待どおりであることを確かめる。
+fn ok_case(id: Int, text: &String, count: Int) -> Int
+  intent "取り込みが成功し、レコード数が期待どおりであることを確かめる"
+  requires none
+  ensures none
+  effects none
+{
+  return match import_zone(&text, &org(), ZoneKind.Public, Some(300)) {
+    Ok(z) => match z.record_count == count {
+      true => 0,
+      false => id,
+    },
+    Err(e) => id,
+  };
+}
+
+// 1 行目から順に、ゾーンファイルの本文を組み立てる。
+fn join2(a: &String, b: &String) -> String
+  intent "2 行をつなぐ"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = a.as_bytes();
+  out.push(10);
+  out.extend(&b.as_bytes());
+  return text_of(out);
+}
+
+// 書き出して、取り込み直して、もう一度書き出すと、同じになる。
+fn export_twice(text: &String, origin: &Bytes, ttl: Int) -> Result<(String, String, Int), ZoneError>
+  intent "取り込み→書き出し→取り込み→書き出しを行い、2 回の書き出しとレコード数を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let z1 = import_zone(&text, &origin, ZoneKind.Public, Some(ttl))?;
+  let t1 = export_zone(&z1);
+  let z2 = import_zone(&t1, &origin, ZoneKind.Public, Some(ttl))?;
+  let t2 = export_zone(&z2);
+  return Ok((t1, t2, z2.record_count));
+}
+
+fn roundtrip_cases() -> Int
+  intent "取り込みと書き出しの往復の試験"
+  requires none
+  ensures none
+  effects none
+{
+  // 1: 試験ゾーン全体（50 レコード）の往復。2 回目の書き出しは 1 回目と同じ。
+  let a = match export_twice(&example_text(), &example_origin(), 300) {
+    Ok((t1, t2, n)) => match t1 == t2 && n == 50 {
+      true => 0,
+      false => 1,
+    },
+    Err(e) => 2,
+  };
+  if a != 0 {
+    return a;
+  }
+  let b = match export_twice(&corp_text(), &corp_origin(), 60) {
+    Ok((t1, t2, n)) => match t1 == t2 && n == 4 {
+      true => 0,
+      false => 3,
+    },
+    Err(e) => 4,
+  };
+  if b != 0 {
+    return b;
+  }
+  return 0;
+}
+
+// 書き方の揺れ（相対名・@・所有者の省略・TTL とクラスの順・括弧・コメント・エスケープ・$ORIGIN の変更・大文字小文字）を含むゾーンファイル。
+pub fn variety_text() -> String
+  intent "書き方の揺れを含むゾーンファイルを返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  b.extend(&"$ORIGIN Test.Example.\n".as_bytes());
+  b.extend(&"$TTL 120\n".as_bytes());
+  b.extend(&"@ IN SOA ns.test.example. admin.test.example. (\n".as_bytes());
+  b.extend(&"      1 ; serial\n".as_bytes());
+  b.extend(&"      3600 600 86400 120 )\n".as_bytes());
+  b.extend(&"@  NS ns\n".as_bytes());
+  b.extend(&"ns 60 IN A 10.0.0.1\n".as_bytes());
+  b.extend(&"NS IN 90 AAAA 2001:DB8::1\n".as_bytes());
+  b.extend(&"  TXT \"a b\" c \"q\\\"uote\\\\\" \"\\065\" ; 所有者の省略\n".as_bytes());
+  b.extend(&"a\\.b A 10.0.0.2\n".as_bytes());
+  b.extend(&"@ mx 5 MAIL.example.org.\n".as_bytes());
+  b.extend(&"$ORIGIN sub.test.example.\n".as_bytes());
+  b.extend(&"h A 10.0.0.3\n".as_bytes());
+  b.extend(&"@ A 10.0.0.4\n".as_bytes());
+  b.extend(&"\n".as_bytes());
+  b.extend(&"   ; コメントだけの行\n".as_bytes());
+  b.extend(&"_srv._tcp SRV 1 2 3 h\n".as_bytes());
+  b.extend(&"caa CAA 128 issue \"x;y\"\n".as_bytes());
+  return text_of(b);
+}
+
+// 上のゾーンの書き出し（名前はすべて絶対名・所有者は小文字・RDATA の名前は書かれた綴りのまま・TTL とクラスを毎行・AAAA は省略しない 16 進）。
+// TTL を省いた行は既定の TTL（$TTL）。空の非終端の節（sub）は、子（h.sub）を足したときに先にできるので、書き出しの順は sub、h.sub。
+fn variety_expected() -> String
+  intent "書き方の揺れを含むゾーンファイルの書き出しの期待値を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  b.extend(&"$ORIGIN test.example.\n".as_bytes());
+  b.extend(&"$TTL 120\n".as_bytes());
+  b.extend(&"test.example. 120 IN SOA ns.test.example. admin.test.example. 1 3600 600 86400 120\n".as_bytes());
+  b.extend(&"test.example. 120 IN NS ns.Test.Example.\n".as_bytes());
+  b.extend(&"test.example. 120 IN MX 5 MAIL.example.org.\n".as_bytes());
+  b.extend(&"ns.test.example. 60 IN A 10.0.0.1\n".as_bytes());
+  b.extend(&"ns.test.example. 90 IN AAAA 2001:db8:0:0:0:0:0:1\n".as_bytes());
+  b.extend(&"ns.test.example. 120 IN TXT \"a b\" \"c\" \"q\\034uote\\092\" \"A\"\n".as_bytes());
+  b.extend(&"a\\046b.test.example. 120 IN A 10.0.0.2\n".as_bytes());
+  b.extend(&"sub.test.example. 120 IN A 10.0.0.4\n".as_bytes());
+  b.extend(&"h.sub.test.example. 120 IN A 10.0.0.3\n".as_bytes());
+  b.extend(&"_srv._tcp.sub.test.example. 120 IN SRV 1 2 3 h.sub.test.example.\n".as_bytes());
+  b.extend(&"caa.sub.test.example. 120 IN CAA 128 issue \"x;y\"\n".as_bytes());
+  return text_of(b);
+}
+
+fn variety_case() -> Int
+  intent "書き方の揺れを含むゾーンの書き出しが、期待どおりであることを確かめる"
+  requires none
+  ensures none
+  effects none
+{
+  let origin = dn(&"test.example");
+  return match import_zone(&variety_text(), &origin, ZoneKind.Public, Some(300)) {
+    Ok(z) => match export_zone(&z) == variety_expected() {
+      true => 0,
+      false => 11,
+    },
+    Err(e) => 12,
+  };
+}
+
+// 拒否する入力: 失敗の種類（番号）と行番号。
+fn syntax_cases() -> Int
+  intent "構文・RDATA・クラス・ディレクティブの誤りの拒否の試験"
+  requires none
+  ensures none
+  effects none
+{
+  // RDATA の誤り（18）。
+  let mut r = err_case(101, &"a A 1.2.3", 18, 1);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(102, &"a A 1.2.3.256", 18, 1);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(103, &"a A 1.2.3.4.5", 18, 1);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(104, &"a A", 18, 1);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(105, &"x A 1.2.3.4\na AAAA 1::2::3", 18, 2);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(106, &"a AAAA 12345::1", 18, 1);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(107, &"a AAAA 1:2:3:4:5:6:7:8:9", 18, 1);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(108, &"a AAAA 1:2:3:4:5:6:7", 18, 1);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(109, &"a AAAA :1:2:3:4:5:6:7", 18, 1);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(110, &"a AAAA 1:2:3:4:5:6:7:", 18, 1);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(111, &"a AAAA ::g", 18, 1);
+  if r != 0 {
+    return r;
+  }
+  // 未知の種別（HINFO）は、決定 3 の 9 種以外なので拒否する。
+  r = err_case(112, &"a HINFO x y", 18, 1);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(113, &"a MX 65536 b", 18, 1);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(114, &"a SRV 1 2 70000 b", 18, 1);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(115, &"a CAA 256 issue \"x\"", 18, 1);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(116, &"a SOA ns h 1 2 3 4", 18, 1);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(117, &"a SOA ns h 1 2 3 4 4294967296", 18, 1);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(118, &"a MX 10", 18, 1);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(119, &"a TXT", 18, 1);
+  if r != 0 {
+    return r;
+  }
+  // CAA のタグが英数字でない（ゾーンの検査。行を持たない値の誤り 9）。
+  r = err_case(120, &"a CAA 0 is-sue \"x\"", 9, 0);
+  if r != 0 {
+    return r;
+  }
+  // クラスが IN 以外（19）。
+  r = err_case(121, &"a CH A 1.2.3.4", 19, 1);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(122, &"x A 1.2.3.4\na 300 HS A 1.2.3.4", 19, 2);
+  if r != 0 {
+    return r;
+  }
+  // 構文の誤り（17）: 種別がない・未知のディレクティブ・引数の過不足・閉じない引用符・括弧・不正なエスケープ・先頭の所有者の省略。
+  r = err_case(123, &"a IN", 17, 1);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(124, &"$FOO bar", 17, 1);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(125, &"$TTL", 17, 1);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(126, &"$ORIGIN a b", 17, 1);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(127, &"$INCLUDE x", 17, 1);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(128, &"a TXT \"unterminated", 17, 1);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(129, &"a TXT \"\\999\"", 17, 1);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(130, &"a A 1.2.3.4 )", 17, 1);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(131, &"a SOA ns h ( 1 2 3 4 5", 17, 1);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(132, &"  A 1.2.3.4", 17, 1);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(133, &"a..b A 1.2.3.4", 17, 1);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(134, &"a TXT \"x\ny\"", 17, 1);
+  if r != 0 {
+    return r;
+  }
+  // 括弧で続く行の後のエラーは、その行の最初の物理行の番号。
+  r = err_case(135, &"x A 1.2.3.4\n; c\n\na SOA ns h (\n 1 2 3\n 4 )", 18, 4);
+  if r != 0 {
+    return r;
+  }
+  // TTL: $TTL は 5〜86,400（14）、レコードは 0〜2,147,483,647（14）。
+  r = err_case(140, &"$TTL 4", 14, 0);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(141, &"$TTL 86401", 14, 0);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(142, &"a 2147483648 A 1.2.3.4", 14, 0);
+  if r != 0 {
+    return r;
+  }
+  r = ok_case(143, &"$TTL 5\na A 1.2.3.4", 1);
+  if r != 0 {
+    return r;
+  }
+  r = ok_case(144, &"$TTL 86400\na A 1.2.3.4", 1);
+  if r != 0 {
+    return r;
+  }
+  r = ok_case(145, &"a 2147483647 A 1.2.3.4", 1);
+  if r != 0 {
+    return r;
+  }
+  r = ok_case(146, &"a 0 A 1.2.3.4", 1);
+  if r != 0 {
+    return r;
+  }
+  return 0;
+}
+
+// 整合性の誤り（ゾーンの検査）。
+fn integrity_cases() -> Int
+  intent "名前・CNAME・SOA・委任の整合性の拒否の試験"
+  requires none
+  ensures none
+  effects none
+{
+  // ゾーンの外（5）。
+  let mut r = err_case(201, &"a.other. A 1.2.3.4", 5, 0);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(202, &"example.com. A 1.2.3.4", 5, 0);
+  if r != 0 {
+    return r;
+  }
+  // CNAME の衝突（11）。
+  r = err_case(203, &"a CNAME b\na A 1.2.3.4", 11, 0);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(204, &"a A 1.2.3.4\na CNAME b", 11, 0);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(205, &"a CNAME b\na CNAME c", 11, 0);
+  if r != 0 {
+    return r;
+  }
+  // 同じ CNAME は重複として 1 つにまとめる。
+  r = ok_case(206, &"a CNAME b\na CNAME b", 1);
+  if r != 0 {
+    return r;
+  }
+  r = ok_case(207, &"a A 1.2.3.4\na A 1.2.3.5\na A 1.2.3.4", 2);
+  if r != 0 {
+    return r;
+  }
+  // SOA（12）: 起点以外・2 つ目（別の値）。
+  r = err_case(208, &"x SOA ns h 1 2 3 4 5", 12, 0);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(209, &"@ SOA ns h 1 2 3 4 5\n@ SOA ns h 2 2 3 4 5", 12, 0);
+  if r != 0 {
+    return r;
+  }
+  r = ok_case(210, &"@ SOA ns h 1 2 3 4 5\n@ SOA ns h 1 2 3 4 5", 1);
+  if r != 0 {
+    return r;
+  }
+  // 委任の名前（起点以外の NS）には NS 以外を置けない（15）。起点の NS は他と共存できる。
+  r = err_case(211, &"sub NS ns.x.\nsub A 1.2.3.4", 15, 0);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(212, &"sub A 1.2.3.4\nsub NS ns.x.", 15, 0);
+  if r != 0 {
+    return r;
+  }
+  r = ok_case(213, &"@ NS ns.x.\n@ A 1.2.3.4\nglue.sub A 1.2.3.5\nsub NS ns.x.", 4);
+  if r != 0 {
+    return r;
+  }
+  // 名前の比較は大文字小文字を区別しない（CNAME との共存も、重複も）。
+  r = err_case(220, &"WWW A 1.2.3.4\nwww CNAME x", 11, 0);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(221, &"www CNAME x\nWWW.Example.ORG. A 1.2.3.4", 11, 0);
+  if r != 0 {
+    return r;
+  }
+  r = ok_case(222, &"WWW A 1.2.3.4\nwww A 1.2.3.4", 1);
+  if r != 0 {
+    return r;
+  }
+  // 名前の長さ: ラベル 63 バイトは通り、64 バイトは拒否（7）。名前 255 バイト（ワイヤー形式）は通り、256 バイトは拒否（6）。
+  r = ok_case(214, &named(63, 0, 0, 0), 1);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(215, &named(64, 0, 0, 0), 7, 0);
+  if r != 0 {
+    return r;
+  }
+  // 起点 example.org（ワイヤー形式 13 バイト）の下。63・63・63 の 3 ラベル（192 バイト）と、最後のラベルは 1 + 長さ。192 + 13 = 205、残り 50 バイトに最後のラベル（1 + 49）で 255。
+  r = ok_case(216, &named(63, 63, 63, 49), 1);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(217, &named(63, 63, 63, 50), 6, 0);
+  if r != 0 {
+    return r;
+  }
+  // TXT の文字列は 255 バイトまで。
+  r = ok_case(218, &txt_line(255), 1);
+  if r != 0 {
+    return r;
+  }
+  r = err_case(219, &txt_line(256), 18, 1);
+  if r != 0 {
+    return r;
+  }
+  return 0;
+}
+
+// 長さ l1〜l4（0 は無し）の 'a' のラベルを点でつないだ所有者の名前の A レコード 1 行。
+fn named(l1: Int, l2: Int, l3: Int, l4: Int) -> String
+  intent "指定した長さのラベルをつないだ所有者の A レコードの行を作る"
+  requires 0 <= l1 && 0 <= l2 && 0 <= l3 && 0 <= l4
+  ensures none
+  effects none
+{
+  let mut b = rep(97, l1);
+  if l2 > 0 {
+    b.push(46);
+    b.extend(&rep(97, l2));
+  }
+  if l3 > 0 {
+    b.push(46);
+    b.extend(&rep(97, l3));
+  }
+  if l4 > 0 {
+    b.push(46);
+    b.extend(&rep(97, l4));
+  }
+  b.extend(&" A 1.2.3.4".as_bytes());
+  return text_of(b);
+}
+
+fn txt_line(len: Int) -> String
+  intent "長さ len の TXT の文字列を持つ行を作る"
+  requires 0 <= len
+  ensures none
+  effects none
+{
+  let mut b = "a TXT \"".as_bytes();
+  b.extend(&rep(120, len));
+  b.push(34);
+  return text_of(b);
+}
+
+// 数字 5 桁（0 埋め）。
+fn digits5(i: Int) -> Bytes
+  intent "0 以上 100000 未満の整数を 5 桁の ASCII の数字にする"
+  requires 0 <= i && i < 100000
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  b.push(48 + i / 10000 % 10);
+  b.push(48 + i / 1000 % 10);
+  b.push(48 + i / 100 % 10);
+  b.push(48 + i / 10 % 10);
+  b.push(48 + i % 10);
+  return b;
+}
+
+// "h<5 桁>.example.org" のワイヤー形式。
+fn host_name(i: Int) -> Bytes
+  intent "i ごとに異なる example.org の下の名前を作る"
+  requires 0 <= i && i < 100000
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  b.push(6);
+  b.push(104);
+  b.extend(&digits5(i));
+  b.extend(&org());
+  return b;
+}
+
+// "a.b.c.d.e.f.h<5 桁>.example.org"。起点の直前のラベルが i ごとに異なるので、祖先の節もすべて別になる（1 レコードで 7 つの節）。
+fn deep_name(i: Int) -> Bytes
+  intent "祖先の節がすべて i ごとに別になる名前を作る"
+  requires 0 <= i && i < 100000
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  b.extend(&hex(&"01 61 01 62 01 63 01 64 01 65 01 66 06 68"));
+  b.extend(&digits5(i));
+  b.extend(&org());
+  return b;
+}
+
+fn soa_data() -> RData
+  intent "試験用の SOA の値"
+  requires none
+  ensures none
+  effects none
+{
+  return RData.Soa(dn(&"ns.example.org"), dn(&"h.example.org"), 1, 7200, 900, 1209600, 300);
+}
+
+fn new_zone_with_soa(origin: Bytes) -> Result<Zone, ZoneError>
+  intent "SOA を持つゾーンを作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut z = zone_new(origin.clone(), ZoneKind.Public, Some(300))?;
+  zone_add(&mut z, &origin, 300, soa_data())?;
+  zone_add(&mut z, &origin, 300, RData.Ns(dn(&"ns.example.org")))?;
+  return Ok(z);
+}
+
+// 1 ゾーンのレコードは 10,000 まで。10,001 個目は拒否し、既にあるレコードと同じものは上限でも受ける（重複として何もしない）。
+fn record_limit_inner() -> Result<Int, ZoneError>
+  intent "レコードの上限を確かめる"
+  requires none
+  ensures none
+  effects none
+{
+  let mut z = zone_new(org(), ZoneKind.Public, Some(300))?;
+  let mut i = 0;
+  while i < 10000 {
+    let added = zone_add(&mut z, &host_name(i), 60, RData.A(i))?;
+    if added != 1 {
+      return Ok(1);
+    }
+    i = i + 1;
+  }
+  if z.record_count != 10000 {
+    return Ok(2);
+  }
+  let over = match zone_add(&mut z, &host_name(10000), 60, RData.A(10000)) {
+    Ok(k) => 0,
+    Err(e) => zone_error_code(&e),
+  };
+  if over != 2 {
+    return Ok(3);
+  }
+  let dup = zone_add(&mut z, &host_name(0), 60, RData.A(0))?;
+  if dup != 0 {
+    return Ok(4);
+  }
+  if z.record_count != 10000 {
+    return Ok(5);
+  }
+  return Ok(0);
+}
+
+// 名前（空の非終端を含む）は 65,536 まで。1 レコードで 7 つの節が増える名前で、上限に当たるまで足す。
+fn name_limit_inner() -> Result<Int, ZoneError>
+  intent "名前の数の上限を確かめる"
+  requires none
+  ensures none
+  effects none
+{
+  let mut z = zone_new(org(), ZoneKind.Public, Some(300))?;
+  let mut i = 0;
+  let mut code = 0;
+  while code == 0 && i < 10000 {
+    match zone_add(&mut z, &deep_name(i), 60, RData.A(i)) {
+      Ok(k) => {
+        i = i + 1;
+      }
+      Err(e) => {
+        code = zone_error_code(&e);
+      }
+    }
+  }
+  // 起点の節 1 つ + 7 × 9,362 = 65,535 まで入り、9,363 個目で超える。
+  if code != 3 || z.record_count != 9362 || z.nodes.len() != 65535 {
+    return Ok(1);
+  }
+  return Ok(0);
+}
+
+// ゾーンは 64 まで。同じ起点・SOA のないゾーンも拒否する。
+fn zone_limit_inner() -> Result<Int, ZoneError>
+  intent "ゾーンの数の上限などを確かめる"
+  requires none
+  ensures none
+  effects none
+{
+  let mut s = store_new();
+  let mut i = 0;
+  while i < 64 {
+    let mut origin = Bytes.new();
+    origin.push(6);
+    origin.push(122);
+    origin.extend(&digits5(i));
+    origin.extend(&dn(&"test"));
+    let z = new_zone_with_soa(origin)?;
+    store_add_zone(&mut s, z)?;
+    i = i + 1;
+  }
+  let mut o65 = Bytes.new();
+  o65.push(6);
+  o65.push(122);
+  o65.extend(&digits5(64));
+  o65.extend(&dn(&"test"));
+  let too_many = match store_add_zone(&mut s, new_zone_with_soa(o65)?) {
+    Ok(k) => 0,
+    Err(e) => zone_error_code(&e),
+  };
+  if too_many != 1 {
+    return Ok(1);
+  }
+  // 同じ起点（大文字小文字を区別しない）。
+  let mut o0 = Bytes.new();
+  o0.push(6);
+  o0.push(90);
+  o0.extend(&digits5(0));
+  o0.extend(&dn(&"TEST"));
+  let exists = match store_add_zone(&mut s, new_zone_with_soa(o0)?) {
+    Ok(k) => 0,
+    Err(e) => zone_error_code(&e),
+  };
+  if exists != 4 {
+    return Ok(2);
+  }
+  let mut s2 = store_new();
+  let no_soa = match store_add_zone(&mut s2, zone_new(org(), ZoneKind.Public, Some(300))?) {
+    Ok(k) => 0,
+    Err(e) => zone_error_code(&e),
+  };
+  if no_soa != 13 {
+    return Ok(3);
+  }
+  return Ok(0);
+}
+
+pub fn limit_cases() -> Int
+  intent "上限の試験（レコード・名前・ゾーン）"
+  requires none
+  ensures none
+  effects none
+{
+  let a = match record_limit_inner() {
+    Ok(k) => k,
+    Err(e) => 90,
+  };
+  if a != 0 {
+    return 300 + a;
+  }
+  let b = match name_limit_inner() {
+    Ok(k) => k,
+    Err(e) => 90,
+  };
+  if b != 0 {
+    return 310 + b;
+  }
+  let c = match zone_limit_inner() {
+    Ok(k) => k,
+    Err(e) => 90,
+  };
+  if c != 0 {
+    return 320 + c;
+  }
+  return 0;
+}
+
+// 取り込みの大きさ: 4 MiB（4,194,304 バイト）は通り、1 バイト増えると拒否（16）。既定の TTL は 5〜86,400。
+fn size_inner() -> Result<Int, ZoneError>
+  intent "取り込みの大きさの上限と、既定の TTL の範囲を確かめる"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  b.push(10);
+  let mut k = 0;
+  while k < 22 {
+    let c = b.clone();
+    b.extend(&c);
+    k = k + 1;
+  }
+  // b は 4,194,304 バイトの改行だけ。
+  if b.byte_len() != 4194304 {
+    return Ok(1);
+  }
+  let exact = text_of(b.clone());
+  let z = import_zone(&exact, &org(), ZoneKind.Public, Some(300))?;
+  if z.record_count != 0 {
+    return Ok(2);
+  }
+  b.push(10);
+  let over = text_of(b);
+  let code = match import_zone(&over, &org(), ZoneKind.Public, Some(300)) {
+    Ok(zz) => 0,
+    Err(e) => zone_error_code(&e),
+  };
+  if code != 16 {
+    return Ok(3);
+  }
+  let t4 = match zone_new(org(), ZoneKind.Public, Some(4)) {
+    Ok(zz) => 0,
+    Err(e) => zone_error_code(&e),
+  };
+  let t5 = match zone_new(org(), ZoneKind.Public, Some(5)) {
+    Ok(zz) => 0,
+    Err(e) => zone_error_code(&e),
+  };
+  let t86400 = match zone_new(org(), ZoneKind.Public, Some(86400)) {
+    Ok(zz) => 0,
+    Err(e) => zone_error_code(&e),
+  };
+  let t86401 = match zone_new(org(), ZoneKind.Public, Some(86401)) {
+    Ok(zz) => 0,
+    Err(e) => zone_error_code(&e),
+  };
+  if t4 != 14 || t5 != 0 || t86400 != 0 || t86401 != 14 {
+    return Ok(4);
+  }
+  return Ok(0);
+}
+
+pub fn size_case() -> Int
+  intent "取り込みの大きさの試験。0 なら通った"
+  requires none
+  ensures none
+  effects none
+{
+  return match size_inner() {
+    Ok(k) => match k {
+      0 => 0,
+      _ => 330 + k,
+    },
+    Err(e) => 339,
+  };
+}
+
+// 種別（公開・内部）・既定の TTL・形式の検査（起点の NS）。
+fn kind_inner() -> Result<Int, ZoneError>
+  intent "ゾーンの種別・既定の TTL・ストアの形式の検査を確かめる"
+  requires none
+  ensures none
+  effects none
+{
+  // 既定の TTL: 公開 300 秒、内部 30 秒。Some なら 5〜86,400 秒。
+  let pub_default = zone_new(org(), ZoneKind.Public, None)?;
+  if pub_default.default_ttl != 300 {
+    return Ok(1);
+  }
+  let internal = dn(&"sigil.internal");
+  let int_default = zone_new(internal.clone(), ZoneKind.Internal, None)?;
+  if int_default.default_ttl != 30 {
+    return Ok(2);
+  }
+  let explicit = zone_new(internal.clone(), ZoneKind.Internal, Some(86400))?;
+  if explicit.default_ttl != 86400 {
+    return Ok(3);
+  }
+  // 種別と起点の食い違い（20）: 内部ゾーンは .internal の下、公開ゾーンは .internal の下に置けない。
+  let a = match zone_new(org(), ZoneKind.Internal, None) {
+    Ok(z) => 0,
+    Err(e) => zone_error_code(&e),
+  };
+  let b = match zone_new(internal.clone(), ZoneKind.Public, None) {
+    Ok(z) => 0,
+    Err(e) => zone_error_code(&e),
+  };
+  let c = match zone_new(dn(&"internal"), ZoneKind.Public, None) {
+    Ok(z) => 0,
+    Err(e) => zone_error_code(&e),
+  };
+  let d = match zone_new(dn(&"INTERNAL"), ZoneKind.Public, None) {
+    Ok(z) => 0,
+    Err(e) => zone_error_code(&e),
+  };
+  if a != 20 || b != 20 || c != 20 || d != 20 {
+    return Ok(4);
+  }
+  // 通る側: 最上位ラベル internal 自身・深い内部の名前・internal を途中に含むだけの公開の名前。
+  zone_new(dn(&"internal"), ZoneKind.Internal, None)?;
+  zone_new(dn(&"a.b.Internal"), ZoneKind.Internal, None)?;
+  zone_new(dn(&"internal.example.com"), ZoneKind.Public, None)?;
+  zone_new(dn(&"notinternal"), ZoneKind.Public, None)?;
+  // 既定の TTL の範囲（5〜86,400）: ちょうどは受理、±1 は拒否（14）。
+  let t4 = match zone_new(internal.clone(), ZoneKind.Internal, Some(4)) {
+    Ok(z) => 0,
+    Err(e) => zone_error_code(&e),
+  };
+  let t86401 = match zone_new(internal.clone(), ZoneKind.Internal, Some(86401)) {
+    Ok(z) => 0,
+    Err(e) => zone_error_code(&e),
+  };
+  if t4 != 14 || t86401 != 14 {
+    return Ok(5);
+  }
+  let mut z = zone_new(org(), ZoneKind.Public, None)?;
+  let s4 = match zone_set_default_ttl(&mut z, 4) {
+    Ok(v) => 0,
+    Err(e) => zone_error_code(&e),
+  };
+  let s86401 = match zone_set_default_ttl(&mut z, 86401) {
+    Ok(v) => 0,
+    Err(e) => zone_error_code(&e),
+  };
+  if s4 != 14 || s86401 != 14 {
+    return Ok(6);
+  }
+  zone_set_default_ttl(&mut z, 5)?;
+  if z.default_ttl != 5 {
+    return Ok(7);
+  }
+  zone_set_default_ttl(&mut z, 86400)?;
+  if z.default_ttl != 86400 {
+    return Ok(8);
+  }
+  // 内部ゾーンで TTL を省いたレコードは 30 秒になる。書き出しにも出る。
+  let iz = import_zone(&"a A 1.2.3.4", &internal, ZoneKind.Internal, None)?;
+  if export_zone(&iz) != "$ORIGIN sigil.internal.\n$TTL 30\na.sigil.internal. 30 IN A 1.2.3.4\n" {
+    return Ok(9);
+  }
+  // 形式の検査: 起点の SOA がない（13）・NS がない（21）ゾーンは、ストアに入れられない。
+  let mut s = store_new();
+  let mut only_soa = zone_new(org(), ZoneKind.Public, None)?;
+  zone_add(&mut only_soa, &org(), 300, soa_data())?;
+  let no_ns = match store_add_zone(&mut s, only_soa) {
+    Ok(k) => 0,
+    Err(e) => zone_error_code(&e),
+  };
+  if no_ns != 21 {
+    return Ok(10);
+  }
+  let no_soa = match store_add_zone(&mut s, zone_new(org(), ZoneKind.Public, None)?) {
+    Ok(k) => 0,
+    Err(e) => zone_error_code(&e),
+  };
+  if no_soa != 13 {
+    return Ok(11);
+  }
+  // NS が起点以外にしかないゾーンも、起点の NS がないので拒否する。
+  let mut ns_elsewhere = zone_new(org(), ZoneKind.Public, None)?;
+  zone_add(&mut ns_elsewhere, &org(), 300, soa_data())?;
+  zone_add(&mut ns_elsewhere, &dn(&"sub.example.org"), 300, RData.Ns(dn(&"ns.example.net")))?;
+  let no_apex_ns = match store_add_zone(&mut s, ns_elsewhere) {
+    Ok(k) => 0,
+    Err(e) => zone_error_code(&e),
+  };
+  if no_apex_ns != 21 {
+    return Ok(12);
+  }
+  // SOA と NS がそろえば入る。
+  let ok_zone = new_zone_with_soa(org())?;
+  store_add_zone(&mut s, ok_zone)?;
+  return Ok(0);
+}
+
+pub fn kind_case() -> Int
+  intent "種別・TTL・形式の検査の試験。0 なら通った"
+  requires none
+  ensures none
+  effects none
+{
+  return match kind_inner() {
+    Ok(k) => match k {
+      0 => 0,
+      _ => 340 + k,
+    },
+    Err(e) => 399,
+  };
+}
+
+pub fn run() -> Int
+  intent "ゾーンモデル・ゾーンファイルの試験をすべて実行し、0 か最初に落ちた番号を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let a = roundtrip_cases();
+  if a != 0 {
+    return a;
+  }
+  let b = variety_case();
+  if b != 0 {
+    return b;
+  }
+  let c = syntax_cases();
+  if c != 0 {
+    return c;
+  }
+  let d = integrity_cases();
+  if d != 0 {
+    return d;
+  }
+  let e = limit_cases();
+  if e != 0 {
+    return e;
+  }
+  let f = kind_case();
+  if f != 0 {
+    return f;
+  }
+  return size_case();
+}

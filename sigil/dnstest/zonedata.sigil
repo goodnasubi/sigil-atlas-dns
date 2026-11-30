@@ -1,0 +1,166 @@
+// 権威応答・ゾーンファイルの試験で使うゾーン（ADR 0073 決定 7 第 2 段）。
+
+module dnstest.zonedata
+  targets server
+  trust none
+
+use dns.name.from_dotted;
+use dns.zone.Store;
+use dns.zone.ZoneError;
+use dns.zone.ZoneKind;
+use dns.zone.store_add_zone;
+use dns.zone.store_new;
+use dns.zonefile.import_zone;
+
+fn line(out: &mut Bytes, s: &String)
+  intent "1 行を足す"
+  requires none
+  ensures none
+  effects none
+{
+  out.extend(&s.as_bytes());
+  out.push(10);
+}
+
+// example.com のゾーンファイル。SOA の TTL は 3600、否定応答の最小値は 300。
+pub fn example_text() -> String
+  intent "試験用の example.com のゾーンファイルを返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  line(&mut b, &"$ORIGIN example.com.");
+  line(&mut b, &"$TTL 300");
+  line(&mut b, &"; 試験用のゾーン");
+  line(&mut b, &"@ 3600 IN SOA ns1 hostmaster ( 2026120101 ; serial");
+  line(&mut b, &"   7200 900 1209600 300 )");
+  line(&mut b, &"@ NS ns1");
+  line(&mut b, &"  NS ns2");
+  line(&mut b, &"@ MX 10 mail");
+  line(&mut b, &"@ TXT \"v=spf1 -all\"");
+  line(&mut b, &"ns1 A 192.0.2.53");
+  line(&mut b, &"ns2 A 192.0.2.54");
+  line(&mut b, &"mail A 192.0.2.25");
+  line(&mut b, &"www CNAME web");
+  line(&mut b, &"web A 192.0.2.10");
+  line(&mut b, &"web AAAA 2001:db8::10");
+  line(&mut b, &"web TXT \"hello\" \"world\"");
+  line(&mut b, &"a CNAME b");
+  line(&mut b, &"b CNAME c");
+  line(&mut b, &"c CNAME web");
+  line(&mut b, &"loop1 CNAME loop2");
+  line(&mut b, &"loop2 CNAME loop1");
+  line(&mut b, &"ext CNAME target.example.net.");
+  line(&mut b, &"*.wild A 192.0.2.99");
+  line(&mut b, &"*.wild TXT \"wild\"");
+  line(&mut b, &"exists.wild TXT \"here\"");
+  line(&mut b, &"x.b.wild A 192.0.2.50");
+  line(&mut b, &"*.wc CNAME web");
+  line(&mut b, &"sub NS ns.sub");
+  line(&mut b, &"sub NS ns9.other.net.");
+  line(&mut b, &"ns.sub A 192.0.2.77");
+  line(&mut b, &"ns.sub AAAA 2001:db8::77");
+  line(&mut b, &"deep.name.here A 192.0.2.1");
+  line(&mut b, &"_sip._tcp SRV 10 60 5060 sip");
+  line(&mut b, &"sip A 192.0.2.5");
+  line(&mut b, &"cas CAA 0 issue \"ca.example\"");
+  // 8 回の CNAME（ch1〜ch8）の先が A（ch9）。
+  line(&mut b, &"ch1 CNAME ch2");
+  line(&mut b, &"ch2 CNAME ch3");
+  line(&mut b, &"ch3 CNAME ch4");
+  line(&mut b, &"ch4 CNAME ch5");
+  line(&mut b, &"ch5 CNAME ch6");
+  line(&mut b, &"ch6 CNAME ch7");
+  line(&mut b, &"ch7 CNAME ch8");
+  line(&mut b, &"ch8 CNAME ch9");
+  line(&mut b, &"ch9 A 192.0.2.9");
+  // 9 回の CNAME（lg1〜lg9）の先が A（lg10）。8 回を超える。
+  line(&mut b, &"lg1 CNAME lg2");
+  line(&mut b, &"lg2 CNAME lg3");
+  line(&mut b, &"lg3 CNAME lg4");
+  line(&mut b, &"lg4 CNAME lg5");
+  line(&mut b, &"lg5 CNAME lg6");
+  line(&mut b, &"lg6 CNAME lg7");
+  line(&mut b, &"lg7 CNAME lg8");
+  line(&mut b, &"lg8 CNAME lg9");
+  line(&mut b, &"lg9 CNAME lg10");
+  line(&mut b, &"lg10 A 192.0.2.10");
+  return b.to_string_utf8().unwrap_or("");
+}
+
+// 子のゾーン corp.example.com（親とは別のゾーンとして持つ）。SOA の TTL は 30、否定応答の最小値は 300。
+pub fn corp_text() -> String
+  intent "試験用の corp.example.com のゾーンファイルを返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  line(&mut b, &"$TTL 60");
+  line(&mut b, &"@ 30 SOA ns hostmaster 1 7200 900 1209600 300");
+  line(&mut b, &"@ NS ns");
+  line(&mut b, &"ns A 192.0.2.153");
+  line(&mut b, &"host A 192.0.2.150");
+  return b.to_string_utf8().unwrap_or("");
+}
+
+// 内部ゾーン sigil.internal（決定 4）。TTL を省いたレコードは、内部ゾーンの既定の 30 秒になる。
+pub fn internal_text() -> String
+  intent "試験用の sigil.internal のゾーンファイルを返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  line(&mut b, &"@ SOA ns hostmaster 1 7200 900 1209600 300");
+  line(&mut b, &"@ NS ns");
+  line(&mut b, &"ns A 10.0.0.1");
+  line(&mut b, &"sigix A 10.0.0.2");
+  line(&mut b, &"sigix AAAA fd00::2");
+  return b.to_string_utf8().unwrap_or("");
+}
+
+pub fn internal_origin() -> Bytes
+  intent "sigil.internal の名前"
+  requires none
+  ensures none
+  effects none
+{
+  return from_dotted(&"sigil.internal").unwrap_or(Bytes.new());
+}
+
+pub fn example_origin() -> Bytes
+  intent "example.com の名前"
+  requires none
+  ensures none
+  effects none
+{
+  return from_dotted(&"example.com").unwrap_or(Bytes.new());
+}
+
+pub fn corp_origin() -> Bytes
+  intent "corp.example.com の名前"
+  requires none
+  ensures none
+  effects none
+{
+  return from_dotted(&"corp.example.com").unwrap_or(Bytes.new());
+}
+
+// 3 つのゾーン（example.com・corp.example.com・内部の sigil.internal）を持つストア。失敗なら ZoneError。
+pub fn example_store() -> Result<Store, ZoneError>
+  intent "試験用のゾーン 3 つを持つストアを作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut s = store_new();
+  let z1 = import_zone(&example_text(), &example_origin(), ZoneKind.Public, None)?;
+  store_add_zone(&mut s, z1)?;
+  let z2 = import_zone(&corp_text(), &corp_origin(), ZoneKind.Public, Some(60))?;
+  store_add_zone(&mut s, z2)?;
+  let z3 = import_zone(&internal_text(), &internal_origin(), ZoneKind.Internal, None)?;
+  store_add_zone(&mut s, z3)?;
+  return Ok(s);
+}

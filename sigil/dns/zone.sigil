@@ -1,0 +1,711 @@
+// ゾーンモデル（ADR 0073 決定 3・決定 7 第 2 段）。メモリ内のゾーン・レコードと、上限・整合性の検査。
+// 名前は小文字に正規化して持つ（DNS の名前は大文字小文字を区別しない）。クラスは IN だけ。
+// ゾーンは名前ごとの節（Node）を持ち、名前の小文字のハッシュで 1,024 個の桶に分けて引く。
+// レコードを持たない祖先の名前（空の非終端）も節として持つ（NXDOMAIN と NODATA の区別に要る）。
+
+module dns.zone
+  targets server
+  trust none
+
+use dns.encode.rdata_bytes;
+use dns.name.validate_wire;
+use dns.types.RData;
+use dns.types.Record;
+use dns.types.WireError;
+use dns.types.new_record;
+use dns.types.rdata_type;
+
+// ゾーン・ストア・取り込みの失敗。Syntax・BadRdata・BadClass は、ゾーンファイルの行番号（1 から）を持つ。
+pub enum ZoneError {
+  // 1 インスタンスのゾーンが 64 を超える。
+  TooManyZones,
+  // 1 ゾーンのレコードが 10,000 を超える。
+  TooManyRecords,
+  // 1 ゾーンの名前（空の非終端を含む）が 65,536 を超える。
+  TooManyNames,
+  // 同じ起点のゾーンが既にある。
+  ZoneExists,
+  // 名前がゾーンの起点の下にない。
+  OutOfZone,
+  // 名前が 255 バイト（ワイヤー形式。表記で 253）を超える。
+  NameTooLong,
+  // ラベルが 63 バイトを超える。
+  LabelTooLong,
+  // 名前の形が不正。
+  InvalidName,
+  // 値が範囲外（数値・AAAA の長さ・TXT の文字列の長さ・CAA のタグ）。
+  BadValue,
+  // 決定 3 の 9 種以外の種別。
+  UnsupportedType,
+  // CNAME が、同じ名前の他のレコードと共存している。
+  CnameConflict,
+  // SOA が起点にない、または 2 つ目。
+  BadSoa,
+  // SOA がないゾーンはストアに入れられない。
+  MissingSoa,
+  // TTL が範囲外（既定 5〜86,400、レコードは 0〜2,147,483,647）。
+  BadTtl,
+  // 委任の名前（起点以外の NS）に、NS 以外のレコードがある。
+  NsConflict,
+  // ゾーンファイルが 4 MiB を超える。
+  TooLarge,
+  // ゾーンファイルの構文の誤り（行番号）。
+  Syntax(Int),
+  // ゾーンファイルの RDATA の誤り（行番号）。
+  BadRdata(Int),
+  // ゾーンファイルのクラスが IN でない（行番号）。
+  BadClass(Int),
+  // 内部ゾーンが `.internal` の下にない、または公開ゾーンが `.internal` の下にある（決定 4。両方に同じ名前を持たない）。
+  KindMismatch,
+  // 起点に NS がないゾーンはストアに入れられない。
+  MissingNs,
+}
+
+// 公開ゾーンと内部ゾーン（決定 4）。内部ゾーンは予約済みの最上位ラベル `.internal` の下にだけ置け、公開ゾーンは置けない。
+// 既定の TTL は、公開ゾーンが 300 秒、内部ゾーンが 30 秒。
+pub enum ZoneKind {
+  Public,
+  Internal,
+}
+
+pub fn zone_error_code(e: &ZoneError) -> Int
+  intent "失敗の種類ごとに固有の番号を返す"
+  requires none
+  ensures 1 <= result && result <= 21
+  effects none
+{
+  return match e {
+    ZoneError.TooManyZones => 1,
+    ZoneError.TooManyRecords => 2,
+    ZoneError.TooManyNames => 3,
+    ZoneError.ZoneExists => 4,
+    ZoneError.OutOfZone => 5,
+    ZoneError.NameTooLong => 6,
+    ZoneError.LabelTooLong => 7,
+    ZoneError.InvalidName => 8,
+    ZoneError.BadValue => 9,
+    ZoneError.UnsupportedType => 10,
+    ZoneError.CnameConflict => 11,
+    ZoneError.BadSoa => 12,
+    ZoneError.MissingSoa => 13,
+    ZoneError.BadTtl => 14,
+    ZoneError.NsConflict => 15,
+    ZoneError.TooLarge => 16,
+    ZoneError.Syntax(n) => 17,
+    ZoneError.BadRdata(n) => 18,
+    ZoneError.BadClass(n) => 19,
+    ZoneError.KindMismatch => 20,
+    ZoneError.MissingNs => 21,
+  };
+}
+
+// ゾーンファイルの行番号（行を持たない失敗は 0）。
+pub fn zone_error_line(e: &ZoneError) -> Int
+  intent "失敗が起きたゾーンファイルの行番号を返す（行を持たない失敗は 0）"
+  requires none
+  ensures 0 <= result
+  effects none
+{
+  return match e {
+    ZoneError.Syntax(n) => n,
+    ZoneError.BadRdata(n) => n,
+    ZoneError.BadClass(n) => n,
+    _ => 0,
+  };
+}
+
+// 1 つの名前の節。rrs は、その名前のレコード（空の非終端は空）。
+pub struct Node {
+  name: Bytes,
+  rrs: List<Record>,
+}
+
+pub struct Zone {
+  origin: Bytes,
+  kind: ZoneKind,
+  default_ttl: Int,
+  nodes: List<Node>,
+  buckets: List<List<Int>>,
+  record_count: Int,
+  has_soa: Bool,
+}
+
+pub struct Store {
+  zones: List<Zone>,
+}
+
+pub fn max_zones() -> Int
+  intent "1 インスタンスのゾーンの上限"
+  requires none
+  ensures result == 64
+  effects none
+{
+  return 64;
+}
+
+pub fn max_records() -> Int
+  intent "1 ゾーンのレコードの上限"
+  requires none
+  ensures result == 10000
+  effects none
+{
+  return 10000;
+}
+
+pub fn max_nodes() -> Int
+  intent "1 ゾーンの名前（空の非終端を含む）の上限"
+  requires none
+  ensures result == 65536
+  effects none
+{
+  return 65536;
+}
+
+fn name_error(e: WireError) -> ZoneError
+  intent "名前の検査の失敗をゾーンの失敗にする"
+  requires none
+  ensures none
+  effects none
+{
+  return match e {
+    WireError.NameTooLong => ZoneError.NameTooLong,
+    WireError.LabelTooLong => ZoneError.LabelTooLong,
+    _ => ZoneError.InvalidName,
+  };
+}
+
+// ワイヤー形式の名前を小文字にする（ASCII の A〜Z だけ。長さのバイトは 63 以下なので変わらない）。
+pub fn lower(b: &Bytes) -> Bytes
+  intent "名前を小文字にした複製を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.with_capacity(b.byte_len());
+  let mut i = 0;
+  while i < b.byte_len() {
+    let c = b.get(i).unwrap_or(0);
+    if c >= 65 && c <= 90 {
+      out.push(c + 32);
+    } else {
+      out.push(c);
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+// 名前から先頭のラベルを 1 つ除く（ルートはそのまま）。
+pub fn parent(name: &Bytes) -> Bytes
+  intent "名前の先頭のラベルを除いた名前を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let len = name.get(0).unwrap_or(0);
+  if len == 0 {
+    return Bytes.new().concat(&name);
+  }
+  return name.slice(1 + len, name.byte_len()).unwrap_or(Bytes.new());
+}
+
+// name が origin と等しいか、その下にあるか（どちらも小文字・ワイヤー形式）。
+pub fn is_under(name: &Bytes, origin: &Bytes) -> Bool
+  intent "名前が起点と等しいか、その下にあるかを返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut cur = Bytes.new().concat(&name);
+  while cur.byte_len() > origin.byte_len() {
+    cur = parent(&cur);
+  }
+  return cur == origin;
+}
+
+// 名前のハッシュ（小文字化済みの名前に対して）。
+fn name_hash(b: &Bytes) -> Int
+  intent "名前のハッシュ（31 ビット）を返す"
+  requires none
+  ensures 0 <= result && result < 2147483648
+  effects none
+{
+  let mut h = 5381;
+  let mut i = 0;
+  while i < b.byte_len() {
+    h = (h * 33 + b.get(i).unwrap_or(0)) % 2147483648;
+    i = i + 1;
+  }
+  return h;
+}
+
+// 小文字化済みの名前の節の番号を返す。なければ -1。
+pub fn find_node(z: &Zone, name: &Bytes) -> Int
+  intent "名前の節の番号を返す。なければ -1"
+  requires none
+  ensures none
+  effects none
+{
+  let mut found = 0 - 1;
+  match z.buckets.get(name_hash(&name) % 1024) {
+    Some(bucket) => {
+      let mut k = 0;
+      while found < 0 && k < bucket.len() {
+        let mut idx = 0 - 1;
+        match bucket.get(k) {
+          Some(v) => {
+            idx = v;
+          }
+          None => {}
+        }
+        match z.nodes.get(idx) {
+          Some(n) => {
+            if n.name == name {
+              found = idx;
+            }
+          }
+          None => {}
+        }
+        k = k + 1;
+      }
+    }
+    None => {}
+  }
+  return found;
+}
+
+fn push_node(z: &mut Zone, name: Bytes)
+  intent "空の節を足し、桶に登録する"
+  requires none
+  ensures none
+  effects none
+{
+  let idx = z.nodes.len();
+  let bucket = name_hash(&name) % 1024;
+  z.nodes.push(Node { name: name, rrs: List.new() });
+  match z.buckets.get_mut(bucket) {
+    Some(b) => {
+      b.push(idx);
+    }
+    None => {}
+  }
+}
+
+pub fn kind_default_ttl(kind: &ZoneKind) -> Int
+  intent "ゾーンの種別ごとの既定の TTL（公開 300 秒、内部 30 秒）"
+  requires none
+  ensures result == 300 || result == 30
+  effects none
+{
+  return match kind {
+    ZoneKind.Public => 300,
+    ZoneKind.Internal => 30,
+  };
+}
+
+pub fn is_internal(kind: &ZoneKind) -> Bool
+  intent "内部ゾーンか"
+  requires none
+  ensures none
+  effects none
+{
+  return match kind {
+    ZoneKind.Public => false,
+    ZoneKind.Internal => true,
+  };
+}
+
+// 予約済みの最上位ラベル `.internal` のワイヤー形式。
+fn internal_tld() -> Bytes
+  intent "最上位ラベル internal の名前（ワイヤー形式）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  b.push(8);
+  b.extend(&"internal".as_bytes());
+  b.push(0);
+  return b;
+}
+
+// 空のゾーンを作る。起点は小文字にして持つ。ttl が None なら種別の既定、Some なら 5〜86,400 秒。
+// 内部ゾーンの起点は `.internal` の下（その最上位ラベル自身を含む）、公開ゾーンの起点は `.internal` の下にない。
+pub fn zone_new(origin: Bytes, kind: ZoneKind, ttl: Option<Int>) -> Result<Zone, ZoneError>
+  intent "空のゾーンを作る。起点・種別・既定の TTL（5〜86,400 秒）を検査する"
+  requires none
+  ensures none
+  effects none
+{
+  validate_wire(&origin).map_err(|e| name_error(e))?;
+  let default_ttl = match ttl {
+    Some(v) => v,
+    None => kind_default_ttl(&kind),
+  };
+  if default_ttl < 5 || default_ttl > 86400 {
+    return Err(ZoneError.BadTtl);
+  }
+  let lowered = lower(&origin);
+  if is_internal(&kind) != is_under(&lowered, &internal_tld()) {
+    return Err(ZoneError.KindMismatch);
+  }
+  let mut buckets = List.new();
+  let mut i = 0;
+  while i < 1024 {
+    buckets.push(List.new());
+    i = i + 1;
+  }
+  let mut z = Zone { origin: lowered.clone(), kind: kind, default_ttl: default_ttl, nodes: List.new(), buckets: buckets, record_count: 0, has_soa: false };
+  push_node(&mut z, lowered);
+  return Ok(z);
+}
+
+fn in_u16(v: Int) -> Bool
+  intent "0〜65535 か"
+  requires none
+  ensures none
+  effects none
+{
+  return v >= 0 && v <= 65535;
+}
+
+fn in_u32(v: Int) -> Bool
+  intent "0〜4294967295 か"
+  requires none
+  ensures none
+  effects none
+{
+  return v >= 0 && v <= 4294967295;
+}
+
+fn check_name(n: &Bytes) -> Result<Int, ZoneError>
+  intent "RDATA の中の名前を検査する"
+  requires none
+  ensures none
+  effects none
+{
+  return validate_wire(&n).map_err(|e| name_error(e));
+}
+
+// CAA のタグは、ASCII の英数字だけ（RFC 8659）。
+fn is_tag(t: &Bytes) -> Bool
+  intent "CAA のタグが ASCII の英数字だけか"
+  requires none
+  ensures none
+  effects none
+{
+  let mut ok = true;
+  let mut i = 0;
+  while i < t.byte_len() {
+    let c = t.get(i).unwrap_or(0);
+    if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) {
+      ok = false;
+    }
+    i = i + 1;
+  }
+  return ok;
+}
+
+// RDATA の値の検査。決定 3 の 9 種だけを受ける。
+pub fn check_rdata(rd: &RData) -> Result<Int, ZoneError>
+  intent "RDATA の型・範囲・長さを検査する"
+  requires none
+  ensures none
+  effects none
+{
+  match rd {
+    RData.A(a) => {
+      if !in_u32(a) {
+        return Err(ZoneError.BadValue);
+      }
+    }
+    RData.Aaaa(a) => {
+      if a.byte_len() != 16 {
+        return Err(ZoneError.BadValue);
+      }
+    }
+    RData.Ns(n) => {
+      check_name(&n)?;
+    }
+    RData.Cname(n) => {
+      check_name(&n)?;
+    }
+    RData.Soa(m, r, serial, refresh, retry, expire, minimum) => {
+      check_name(&m)?;
+      check_name(&r)?;
+      if !in_u32(serial) || !in_u32(refresh) || !in_u32(retry) || !in_u32(expire) || !in_u32(minimum) {
+        return Err(ZoneError.BadValue);
+      }
+    }
+    RData.Mx(pref, n) => {
+      if !in_u16(pref) {
+        return Err(ZoneError.BadValue);
+      }
+      check_name(&n)?;
+    }
+    RData.Txt(strings) => {
+      if strings.len() == 0 {
+        return Err(ZoneError.BadValue);
+      }
+      let mut k = 0;
+      while k < strings.len() {
+        match strings.get(k) {
+          Some(t) => {
+            if t.byte_len() > 255 {
+              return Err(ZoneError.BadValue);
+            }
+          }
+          None => {}
+        }
+        k = k + 1;
+      }
+    }
+    RData.Srv(prio, weight, port, n) => {
+      if !in_u16(prio) || !in_u16(weight) || !in_u16(port) {
+        return Err(ZoneError.BadValue);
+      }
+      check_name(&n)?;
+    }
+    RData.Caa(flags, tag, value) => {
+      if flags < 0 || flags > 255 || tag.byte_len() < 1 || tag.byte_len() > 255 || !is_tag(&tag) {
+        return Err(ZoneError.BadValue);
+      }
+    }
+    RData.Opaque(t, d) => {
+      return Err(ZoneError.UnsupportedType);
+    }
+  }
+  return Ok(0);
+}
+
+// 既にある節のレコードと、足すレコードの関係。
+// 戻り値は 0（問題なし）、1（完全に同じレコードが既にある）、2（CNAME の衝突）、3（SOA が既に別の値である）、4（委任の名前の衝突）。
+fn node_relation(n: &Node, rtype: Int, bytes: &Bytes, at_apex: Bool) -> Int
+  intent "節にある既存のレコードと、足すレコードの関係を調べる"
+  requires none
+  ensures 0 <= result && result <= 4
+  effects none
+{
+  let mut dup = false;
+  let mut cname = false;
+  let mut soa = false;
+  let mut ns = false;
+  let mut k = 0;
+  while k < n.rrs.len() {
+    match n.rrs.get(k) {
+      Some(r) => {
+        let t = rdata_type(&r.rdata);
+        if t == rtype {
+          let same = match rdata_bytes(&r.rdata) {
+            Ok(rb) => rb == bytes,
+            Err(e) => false,
+          };
+          if same {
+            dup = true;
+          } else {
+            if rtype == 5 {
+              cname = true;
+            }
+            if rtype == 6 {
+              soa = true;
+            }
+          }
+        } else {
+          if t == 5 || rtype == 5 {
+            cname = true;
+          }
+          if !at_apex && (t == 2 || rtype == 2) {
+            ns = true;
+          }
+        }
+      }
+      None => {}
+    }
+    k = k + 1;
+  }
+  if dup {
+    return 1;
+  }
+  if cname {
+    return 2;
+  }
+  if soa {
+    return 3;
+  }
+  if ns {
+    return 4;
+  }
+  return 0;
+}
+
+// レコードを 1 つ足す。完全に同じレコードが既にあれば何もせず Ok(0)、足せば Ok(1)。
+pub fn zone_add(z: &mut Zone, owner: &Bytes, ttl: Int, rdata: RData) -> Result<Int, ZoneError>
+  intent "ゾーンにレコードを足す。上限・名前・値・CNAME・SOA・委任の整合を検査する"
+  requires none
+  ensures none
+  effects none
+{
+  validate_wire(&owner).map_err(|e| name_error(e))?;
+  let name = lower(&owner);
+  if !is_under(&name, &z.origin) {
+    return Err(ZoneError.OutOfZone);
+  }
+  if ttl < 0 || ttl > 2147483647 {
+    return Err(ZoneError.BadTtl);
+  }
+  check_rdata(&rdata)?;
+  let rtype = rdata_type(&rdata);
+  let at_apex = name == z.origin;
+  if rtype == 6 && !at_apex {
+    return Err(ZoneError.BadSoa);
+  }
+  let bytes = rdata_bytes(&rdata).map_err(|e| ZoneError.BadValue)?;
+  let idx = find_node(&z, &name);
+  let mut rel = 0;
+  if idx >= 0 {
+    match z.nodes.get(idx) {
+      Some(n) => {
+        rel = node_relation(&n, rtype, &bytes, at_apex);
+      }
+      None => {}
+    }
+  }
+  if rel == 1 {
+    return Ok(0);
+  }
+  if rel == 2 {
+    return Err(ZoneError.CnameConflict);
+  }
+  if rel == 3 {
+    return Err(ZoneError.BadSoa);
+  }
+  if rel == 4 {
+    return Err(ZoneError.NsConflict);
+  }
+  if z.record_count >= 10000 {
+    return Err(ZoneError.TooManyRecords);
+  }
+  // 足りない節（自分と、起点までの空の非終端）を数える。
+  let mut missing = 0;
+  if idx < 0 {
+    missing = 1;
+  }
+  let mut up = parent(&name);
+  while up.byte_len() > z.origin.byte_len() {
+    if find_node(&z, &up) < 0 {
+      missing = missing + 1;
+    }
+    up = parent(&up);
+  }
+  if z.nodes.len() + missing > 65536 {
+    return Err(ZoneError.TooManyNames);
+  }
+  let mut up2 = parent(&name);
+  while up2.byte_len() > z.origin.byte_len() {
+    if find_node(&z, &up2) < 0 {
+      push_node(&mut z, up2.clone());
+    }
+    up2 = parent(&up2);
+  }
+  if idx < 0 {
+    push_node(&mut z, name.clone());
+  }
+  let target = find_node(&z, &name);
+  match z.nodes.get_mut(target) {
+    Some(n) => {
+      n.rrs.push(new_record(name, 1, ttl, rdata));
+    }
+    None => {}
+  }
+  z.record_count = z.record_count + 1;
+  if rtype == 6 {
+    z.has_soa = true;
+  }
+  return Ok(1);
+}
+
+// 起点の節に NS があるか。
+fn has_apex_ns(z: &Zone) -> Bool
+  intent "ゾーンの起点に NS があるか"
+  requires none
+  ensures none
+  effects none
+{
+  let mut found = false;
+  let idx = find_node(&z, &z.origin);
+  if idx >= 0 {
+    match z.nodes.get(idx) {
+      Some(n) => {
+        let mut k = 0;
+        while k < n.rrs.len() {
+          match n.rrs.get(k) {
+            Some(r) => {
+              if rdata_type(&r.rdata) == 2 {
+                found = true;
+              }
+            }
+            None => {}
+          }
+          k = k + 1;
+        }
+      }
+      None => {}
+    }
+  }
+  return found;
+}
+
+pub fn store_new() -> Store
+  intent "ゾーンを持たないストアを作る"
+  requires none
+  ensures none
+  effects none
+{
+  return Store { zones: List.new() };
+}
+
+// ゾーンをストアに足す。形式の検査（起点の SOA が 1 つで NS があること）・同じ起点のゾーン・65 個目のゾーンを拒否する。
+pub fn store_add_zone(s: &mut Store, z: Zone) -> Result<Int, ZoneError>
+  intent "ストアにゾーンを足す。SOA・重複・上限を検査する"
+  requires none
+  ensures none
+  effects none
+{
+  if !z.has_soa {
+    return Err(ZoneError.MissingSoa);
+  }
+  if !has_apex_ns(&z) {
+    return Err(ZoneError.MissingNs);
+  }
+  let mut k = 0;
+  while k < s.zones.len() {
+    match s.zones.get(k) {
+      Some(other) => {
+        if other.origin == z.origin {
+          return Err(ZoneError.ZoneExists);
+        }
+      }
+      None => {}
+    }
+    k = k + 1;
+  }
+  if s.zones.len() >= 64 {
+    return Err(ZoneError.TooManyZones);
+  }
+  s.zones.push(z);
+  return Ok(s.zones.len());
+}
+
+// 既定の TTL を変える（5〜86,400 秒）。
+pub fn zone_set_default_ttl(z: &mut Zone, ttl: Int) -> Result<Int, ZoneError>
+  intent "ゾーンの既定の TTL を変える。5〜86,400 秒"
+  requires none
+  ensures none
+  effects none
+{
+  if ttl < 5 || ttl > 86400 {
+    return Err(ZoneError.BadTtl);
+  }
+  z.default_ttl = ttl;
+  return Ok(ttl);
+}
