@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      # Sigil 処理系の固定先（SIGIL_COMMIT）を読む。40 桁の 16 進数でなければ止める。
+      - name: Read pinned Sigil commit
+        id: pin
+        run: |
+          sha=$(tr -d '[:space:]' < SIGIL_COMMIT)
+          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "SIGIL_COMMIT is not a 40-hex commit: '$sha'" >&2
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: goodnasubi/sigil
+          ref: ${{ steps.pin.outputs.sha }}
+          path: sigil-src
+
+      - uses: actions/cache@v4
+        with:
+          path: sigil-src/target
+          key: sigil-target-${{ runner.os }}-${{ steps.pin.outputs.sha }}
+
+      # scripts/check.sh が、固定先のコミットの検証・ビルド・整形・検査・往復試験・拒否試験・ファジング（評価器とネイティブ）を行う。
+      - name: scripts/check.sh
+        env:
+          SIGIL_SRC: ${{ github.workspace }}/sigil-src
+        run: scripts/check.sh

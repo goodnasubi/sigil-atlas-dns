@@ -1,0 +1,996 @@
+// 不正入力の拒否試験（ADR 0073 決定 7 第 1 段の完了条件）。
+// 受け付けない入力と、返す失敗の種類（error_code）を 1 件ずつ確かめる。復号の失敗はすべて形式エラー（rcode 1）に写る。
+// `run` は 0（全部通った）か、最初に落ちた試験の番号を返す。
+
+module dnstest.reject
+  targets server
+  trust none
+
+use dns.decode.decode_message;
+use dns.encode.encode_message;
+use dns.name.from_dotted;
+use dns.types.Message;
+use dns.types.RData;
+use dns.types.error_code;
+use dns.types.error_rcode;
+use dns.types.new_edns;
+use dns.types.new_header;
+use dns.types.new_message;
+use dns.types.new_question;
+use dns.types.new_record;
+use dnstest.support.hex;
+use dnstest.support.name;
+use dnstest.vectors.c_multi;
+use dnstest.vectors.u_multi;
+
+fn hdr(qd: Int, an: Int, ns: Int, ar: Int) -> Bytes
+  intent "ID 1・フラグ 0x0100 の 12 バイトのヘッダーを作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  b.push_u16_be(1);
+  b.push_u16_be(256);
+  b.push_u16_be(qd);
+  b.push_u16_be(an);
+  b.push_u16_be(ns);
+  b.push_u16_be(ar);
+  return b;
+}
+
+fn cat(a: Bytes, b: Bytes) -> Bytes
+  intent "2 つの Bytes をつなぐ"
+  requires none
+  ensures none
+  effects none
+{
+  return a.concat(&b);
+}
+
+fn rep(byte: Int, n: Int) -> Bytes
+  intent "同じバイトを n 個並べる"
+  requires 0 <= byte && byte <= 255 && 0 <= n
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  let mut i = 0;
+  while i < n {
+    b.push(byte);
+    i = i + 1;
+  }
+  return b;
+}
+
+// 復号が、指定した種類で失敗することを確かめる。0 なら通った、そうでなければ id。
+fn expect(id: Int, wire: Bytes, code: Int) -> Int
+  intent "復号が code の失敗で終わることを確かめる（失敗はすべて rcode 1）"
+  requires none
+  ensures none
+  effects none
+{
+  return match decode_message(&wire) {
+    Ok(m) => id,
+    Err(e) => match error_code(&e) == code && error_rcode(&e) == 1 {
+      true => 0,
+      false => id,
+    },
+  };
+}
+
+// 復号が成功することを確かめる（境界の「通る」側）。
+fn accept(id: Int, wire: Bytes) -> Int
+  intent "復号が成功することを確かめる"
+  requires none
+  ensures none
+  effects none
+{
+  return match decode_message(&wire) {
+    Ok(m) => 0,
+    Err(e) => id,
+  };
+}
+
+// 符号化が、指定した種類で失敗することを確かめる。
+fn expect_enc(id: Int, m: Message, compress: Bool, code: Int) -> Int
+  intent "符号化が code の失敗で終わることを確かめる"
+  requires none
+  ensures none
+  effects none
+{
+  return match encode_message(&m, compress) {
+    Ok(w) => id,
+    Err(e) => match error_code(&e) == code {
+      true => 0,
+      false => id,
+    },
+  };
+}
+
+fn label(len: Int) -> Bytes
+  intent "長さ len の ASCII ラベル（長さバイト付き）を作る"
+  requires 0 <= len && len <= 255
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  b.push(len);
+  b.extend(&rep(97, len));
+  return b;
+}
+
+// 質問を qd 個並べ、q0 の名前はルート、qk の名前は「ラベル 1 つ＋ q(k-1) の名前へのポインタ」にする。
+// qk の名前を読むと、ポインタを k 回たどる。
+fn chain(qd: Int) -> Bytes
+  intent "ポインタ連鎖の試験用メッセージを作る"
+  requires 1 <= qd
+  ensures none
+  effects none
+{
+  let mut b = hdr(qd, 0, 0, 0);
+  let mut prev = 12;
+  let mut i = 0;
+  while i < qd {
+    let start = b.byte_len();
+    if i == 0 {
+      b.push(0);
+    } else {
+      b.push(1);
+      b.push(65 + i % 26);
+      b.push(192 + prev / 256);
+      b.push(prev % 256);
+    }
+    b.push_u16_be(1);
+    b.push_u16_be(1);
+    prev = start;
+    i = i + 1;
+  }
+  return b;
+}
+
+// 質問が 1 つ（名前は与えられたバイト列、種別 A・クラス IN）のメッセージ。
+fn one_question(name_bytes: Bytes) -> Bytes
+  intent "質問 1 つのメッセージを作る"
+  requires none
+  ensures none
+  effects none
+{
+  return cat(cat(hdr(1, 0, 0, 0), name_bytes), hex(&"00 01 00 01"));
+}
+
+// 回答セクションに 1 つのレコード（所有者は "a"）を置いたメッセージ。
+fn one_answer(rtype: Int, rdlen: Int, rdata: Bytes) -> Bytes
+  intent "回答 1 つのメッセージを作る（RDLENGTH は引数で指定する）"
+  requires 0 <= rtype && rtype <= 65535 && 0 <= rdlen && rdlen <= 65535
+  ensures none
+  effects none
+{
+  let mut b = cat(hdr(0, 1, 0, 0), hex(&"01 61 00"));
+  b.push_u16_be(rtype);
+  b.push_u16_be(1);
+  b.push_u32_be(60);
+  b.push_u16_be(rdlen);
+  b.extend(&rdata);
+  return b;
+}
+
+// セクションを指定してレコードを 1 つ置く（sec: 1 回答・2 権限・3 追加）。所有者名・種別・RDATA は引数。
+fn one_in(sec: Int, owner: Bytes, rtype: Int, rdata: Bytes) -> Bytes
+  intent "指定したセクションに 1 つのレコードを置いたメッセージを作る"
+  requires 1 <= sec && sec <= 3
+  ensures none
+  effects none
+{
+  let h = match sec {
+    1 => hdr(0, 1, 0, 0),
+    2 => hdr(0, 0, 1, 0),
+    _ => hdr(0, 0, 0, 1),
+  };
+  let mut b = cat(h, owner);
+  b.push_u16_be(rtype);
+  b.push_u16_be(1);
+  b.push_u32_be(60);
+  b.push_u16_be(rdata.byte_len());
+  b.extend(&rdata);
+  return b;
+}
+
+// 1 つ目の失敗番号を返す（0 なら全部通った）。
+fn header_cases() -> Int
+  intent "ヘッダーの長さ・途中切れ・余りの試験"
+  requires none
+  ensures none
+  effects none
+{
+  let mut r = expect(101, Bytes.new(), 1);
+  if r != 0 {
+    return r;
+  }
+  r = expect(102, rep(0, 11), 1);
+  if r != 0 {
+    return r;
+  }
+  // 件数が 1 でも、本体が無い。
+  r = expect(103, hdr(1, 0, 0, 0), 2);
+  if r != 0 {
+    return r;
+  }
+  r = expect(104, hdr(0, 1, 0, 0), 2);
+  if r != 0 {
+    return r;
+  }
+  // 余り: 正しいメッセージの後ろに 1 バイト。
+  r = expect(110, cat(u_multi(), hex(&"00")), 4);
+  if r != 0 {
+    return r;
+  }
+  r = expect(111, cat(c_multi(), hex(&"00")), 4);
+  if r != 0 {
+    return r;
+  }
+  // 件数 0 のヘッダーだけなら通り、後ろに 1 バイトで余り。
+  r = accept(112, hdr(0, 0, 0, 0));
+  if r != 0 {
+    return r;
+  }
+  r = expect(113, cat(hdr(0, 0, 0, 0), hex(&"00")), 4);
+  if r != 0 {
+    return r;
+  }
+  // 質問の途中（型・クラスの手前）で切れる。
+  r = expect(114, cat(hdr(1, 0, 0, 0), hex(&"01 61 00 00 01 00")), 2);
+  if r != 0 {
+    return r;
+  }
+  // RDLENGTH がメッセージの残りより大きい。
+  r = expect(115, one_answer(1, 4, hex(&"c0 00 02")), 2);
+  if r != 0 {
+    return r;
+  }
+  return 0;
+}
+
+// すべての接頭辞（先頭 k バイト）が拒否される。k < 12 は長さの不正、それ以外は途中切れ。
+fn prefix_inner(w: &Bytes) -> Int
+  intent "メッセージの真の接頭辞がすべて拒否されることを確かめる"
+  requires none
+  ensures none
+  effects none
+{
+  let mut k = 0;
+  while k < w.byte_len() {
+    let part = match w.slice(0, k) {
+      Ok(p) => p,
+      Err(e) => Bytes.new(),
+    };
+    let want = match k < 12 {
+      true => 1,
+      false => 2,
+    };
+    let r = expect(k + 1, part, want);
+    if r != 0 {
+      return r;
+    }
+    k = k + 1;
+  }
+  return 0;
+}
+
+fn prefix_cases() -> Int
+  intent "接頭辞の試験（非圧縮・圧縮のベクトル）"
+  requires none
+  ensures none
+  effects none
+{
+  let a = prefix_inner(&u_multi());
+  if a != 0 {
+    return 200000 + a;
+  }
+  let b = prefix_inner(&c_multi());
+  if b != 0 {
+    return 210000 + b;
+  }
+  return 0;
+}
+
+fn pointer_cases() -> Int
+  intent "圧縮ポインタの拒否・境界の試験"
+  requires none
+  ensures none
+  effects none
+{
+  // 循環: ラベルの後ろのポインタが、そのラベルの先頭（自分の名前の先頭）へ戻る。
+  let mut r = expect(301, one_question(hex(&"01 61 c0 0c")), 3);
+  if r != 0 {
+    return r;
+  }
+  // 循環: ポインタが自分自身を指す。
+  r = expect(302, one_question(hex(&"c0 0c")), 3);
+  if r != 0 {
+    return r;
+  }
+  // 前方参照: 自分より後ろ（メッセージ内）を指す。
+  r = expect(303, one_question(hex(&"c0 10")), 5);
+  if r != 0 {
+    return r;
+  }
+  // 前方参照: 直後の位置。
+  r = expect(304, one_question(hex(&"c0 0e")), 5);
+  if r != 0 {
+    return r;
+  }
+  // メッセージ外: 長さより先。
+  r = expect(305, one_question(hex(&"c0 ff")), 7);
+  if r != 0 {
+    return r;
+  }
+  // メッセージ外: ちょうどメッセージの長さ（18）。
+  r = expect(306, one_question(hex(&"c0 12")), 7);
+  if r != 0 {
+    return r;
+  }
+  // メッセージ外: 14 ビットの最大。
+  r = expect(307, one_question(hex(&"ff ff")), 7);
+  if r != 0 {
+    return r;
+  }
+  // ポインタの 2 バイト目が無い。
+  r = expect(308, cat(hdr(1, 0, 0, 0), hex(&"c0")), 2);
+  if r != 0 {
+    return r;
+  }
+  // 連鎖: 16 回までは通り、17 回で拒否される。
+  r = accept(309, chain(17));
+  if r != 0 {
+    return r;
+  }
+  r = expect(310, chain(18), 6);
+  if r != 0 {
+    return r;
+  }
+  r = expect(311, chain(40), 6);
+  if r != 0 {
+    return r;
+  }
+  r = accept(312, chain(2));
+  if r != 0 {
+    return r;
+  }
+  // 連鎖: 直前の部分の開始位置以降を指すポインタは循環として拒否する（ラベル 'a' の先頭 12 から 'b' のポインタが 12 を指す）。
+  r = expect(313, one_question(hex(&"01 61 01 62 c0 0c")), 3);
+  if r != 0 {
+    return r;
+  }
+  // 正しい圧縮: 2 つ目の質問が、1 つ目の名前の末尾（"com"）を指す。
+  let two = cat(cat(hdr(2, 0, 0, 0), hex(&"03 77 77 77 03 63 6f 6d 00 00 01 00 01")), hex(&"01 61 c0 10 00 01 00 01"));
+  r = accept(314, two);
+  if r != 0 {
+    return r;
+  }
+  // ポインタの上位 2 ビットが 11 以外の予約型（01・10）は、ラベル長の超過として拒否する。
+  r = expect(315, one_question(hex(&"40 61")), 8);
+  if r != 0 {
+    return r;
+  }
+  r = expect(316, one_question(hex(&"80 61")), 8);
+  if r != 0 {
+    return r;
+  }
+  r = expect(317, one_question(hex(&"bf 61")), 8);
+  if r != 0 {
+    return r;
+  }
+  return 0;
+}
+
+fn name_cases() -> Int
+  intent "ラベル・名前の長さの境界の試験"
+  requires none
+  ensures none
+  effects none
+{
+  // ラベル 63 バイトは通る。64 バイトは拒否される。
+  let mut r = accept(401, one_question(cat(label(63), hex(&"00"))));
+  if r != 0 {
+    return r;
+  }
+  r = expect(402, one_question(cat(label(64), hex(&"00"))), 8);
+  if r != 0 {
+    return r;
+  }
+  r = expect(403, one_question(cat(label(191), hex(&"00"))), 8);
+  if r != 0 {
+    return r;
+  }
+  // 名前 255 バイト（ワイヤー形式）は通る。256 バイトは拒否される。
+  let n255 = cat(cat(cat(label(63), label(63)), cat(label(63), label(61))), hex(&"00"));
+  let n256 = cat(cat(cat(label(63), label(63)), cat(label(63), label(62))), hex(&"00"));
+  r = accept(404, one_question(n255));
+  if r != 0 {
+    return r;
+  }
+  r = expect(405, one_question(n256), 9);
+  if r != 0 {
+    return r;
+  }
+  // 圧縮で展開した名前が 255 を超える。q0: 63・63 のラベル＋ルート（12 から 129 バイト）。
+  // q1 は「ラベル 63・ラベル 61・q0 へのポインタ」で展開すると 255 バイト、「63・62」だと 256 バイト。
+  let base = cat(hdr(2, 0, 0, 0), cat(cat(label(63), label(63)), hex(&"00 00 01 00 01")));
+  let ok = cat(base.clone(), cat(cat(label(63), label(61)), hex(&"c0 0c 00 01 00 01")));
+  let bad = cat(base, cat(cat(label(63), label(62)), hex(&"c0 0c 00 01 00 01")));
+  r = accept(406, ok);
+  if r != 0 {
+    return r;
+  }
+  r = expect(407, bad, 9);
+  if r != 0 {
+    return r;
+  }
+  // 名前がメッセージの終わりで途切れる（ルートの 0 が無い）。
+  r = expect(408, cat(hdr(1, 0, 0, 0), hex(&"03 61 62 63")), 2);
+  if r != 0 {
+    return r;
+  }
+  r = expect(409, cat(hdr(1, 0, 0, 0), hex(&"03 61 62")), 2);
+  if r != 0 {
+    return r;
+  }
+  return 0;
+}
+
+fn rdata_cases() -> Int
+  intent "RDLENGTH と RDATA の不一致の試験"
+  requires none
+  ensures none
+  effects none
+{
+  // A: 4 バイトちょうどが通る。3・5 バイトは拒否される。
+  let mut r = accept(501, one_answer(1, 4, hex(&"c0 00 02 01")));
+  if r != 0 {
+    return r;
+  }
+  r = expect(502, one_answer(1, 5, hex(&"c0 00 02 01 ff")), 10);
+  if r != 0 {
+    return r;
+  }
+  r = expect(503, one_answer(1, 3, hex(&"c0 00 02")), 10);
+  if r != 0 {
+    return r;
+  }
+  r = expect(504, one_answer(1, 0, Bytes.new()), 10);
+  if r != 0 {
+    return r;
+  }
+  // AAAA: 16 バイトちょうどが通る。15・17 バイトは拒否される。
+  r = accept(505, one_answer(28, 16, rep(1, 16)));
+  if r != 0 {
+    return r;
+  }
+  r = expect(506, one_answer(28, 15, rep(1, 15)), 10);
+  if r != 0 {
+    return r;
+  }
+  r = expect(507, one_answer(28, 17, rep(1, 17)), 10);
+  if r != 0 {
+    return r;
+  }
+  // NS・CNAME: 名前の後ろに余り、または名前が RDLENGTH を超える。
+  r = expect(508, one_answer(2, 4, hex(&"01 62 00 ff")), 10);
+  if r != 0 {
+    return r;
+  }
+  r = expect(509, one_answer(5, 2, hex(&"03 61 62 63 00")), 10);
+  if r != 0 {
+    return r;
+  }
+  r = expect(510, one_answer(2, 0, Bytes.new()), 10);
+  if r != 0 {
+    return r;
+  }
+  // MX: 優先度だけ、または優先度の途中。
+  r = expect(511, one_answer(15, 2, hex(&"00 0a")), 10);
+  if r != 0 {
+    return r;
+  }
+  r = expect(512, one_answer(15, 1, hex(&"00")), 10);
+  if r != 0 {
+    return r;
+  }
+  r = accept(513, one_answer(15, 5, hex(&"00 0a 01 62 00")));
+  if r != 0 {
+    return r;
+  }
+  // TXT: 文字列が RDLENGTH を超える、RDATA が空。
+  r = expect(514, one_answer(16, 3, hex(&"05 61 62")), 10);
+  if r != 0 {
+    return r;
+  }
+  r = expect(515, one_answer(16, 0, Bytes.new()), 10);
+  if r != 0 {
+    return r;
+  }
+  r = accept(516, one_answer(16, 3, hex(&"02 61 62")));
+  if r != 0 {
+    return r;
+  }
+  r = accept(517, one_answer(16, 1, hex(&"00")));
+  if r != 0 {
+    return r;
+  }
+  r = expect(518, one_answer(16, 4, hex(&"02 61 62 01")), 10);
+  if r != 0 {
+    return r;
+  }
+  // SOA: 名前だけで固定部が足りない、固定部が 1 バイト足りない、余り。
+  r = expect(519, one_answer(6, 4, hex(&"01 61 00 01 62 00 00 00 00 00")), 10);
+  if r != 0 {
+    return r;
+  }
+  r = expect(520, one_answer(6, 25, cat(hex(&"01 61 00 01 62 00"), rep(0, 19))), 10);
+  if r != 0 {
+    return r;
+  }
+  r = accept(521, one_answer(6, 26, cat(hex(&"01 61 00 01 62 00"), rep(0, 20))));
+  if r != 0 {
+    return r;
+  }
+  r = expect(522, one_answer(6, 27, cat(hex(&"01 61 00 01 62 00"), rep(0, 21))), 10);
+  if r != 0 {
+    return r;
+  }
+  // SRV: 固定部 6 バイトに満たない。
+  r = expect(523, one_answer(33, 5, hex(&"00 01 00 02 00")), 10);
+  if r != 0 {
+    return r;
+  }
+  r = accept(524, one_answer(33, 9, hex(&"00 01 00 02 00 03 01 61 00")));
+  if r != 0 {
+    return r;
+  }
+  // CAA: 2 バイトに満たない、タグ長が RDLENGTH を超える。
+  r = expect(525, one_answer(257, 1, hex(&"00")), 10);
+  if r != 0 {
+    return r;
+  }
+  r = expect(526, one_answer(257, 4, hex(&"00 09 61 62")), 10);
+  if r != 0 {
+    return r;
+  }
+  r = accept(527, one_answer(257, 2, hex(&"00 00")));
+  if r != 0 {
+    return r;
+  }
+  r = accept(528, one_answer(257, 5, hex(&"00 02 61 62 63")));
+  if r != 0 {
+    return r;
+  }
+  // 未知の種別は、どんな長さの RDATA でも不透明に読める（RDLENGTH 0 と最大近くを含む）。
+  r = accept(529, one_answer(65280, 0, Bytes.new()));
+  if r != 0 {
+    return r;
+  }
+  r = accept(530, one_answer(255, 3, hex(&"01 02 03")));
+  if r != 0 {
+    return r;
+  }
+  r = accept(531, one_answer(252, 0, Bytes.new()));
+  if r != 0 {
+    return r;
+  }
+  // 圧縮ポインタを RDATA の名前に使う（NS が質問の名前を指す）。
+  let comp = cat(cat(hdr(1, 1, 0, 0), hex(&"03 77 77 77 00 00 02 00 01")), hex(&"c0 0c 00 02 00 01 00 00 00 3c 00 02 c0 0c"));
+  r = accept(532, comp);
+  if r != 0 {
+    return r;
+  }
+  // RDATA の名前が、RDATA の外（直後のバイト）まで読み込む。
+  r = expect(533, cat(one_answer(2, 2, hex(&"03 61")), hex(&"62 63 00")), 10);
+  if r != 0 {
+    return r;
+  }
+  return 0;
+}
+
+fn opt_cases() -> Int
+  intent "OPT の位置・数・所有者名・オプション列の試験"
+  requires none
+  ensures none
+  effects none
+{
+  let root = hex(&"00");
+  // 追加セクションの OPT 1 つは通る（オプション 0 件と 1 件）。
+  let mut r = accept(601, one_in(3, root, 41, Bytes.new()));
+  if r != 0 {
+    return r;
+  }
+  r = accept(602, one_in(3, hex(&"00"), 41, hex(&"00 0a 00 02 aa bb")));
+  if r != 0 {
+    return r;
+  }
+  // 回答・権限セクションの OPT は拒否される。
+  r = expect(603, one_in(1, hex(&"00"), 41, Bytes.new()), 13);
+  if r != 0 {
+    return r;
+  }
+  r = expect(604, one_in(2, hex(&"00"), 41, Bytes.new()), 13);
+  if r != 0 {
+    return r;
+  }
+  // 所有者名がルートでない。
+  r = expect(605, one_in(3, hex(&"01 61 00"), 41, Bytes.new()), 14);
+  if r != 0 {
+    return r;
+  }
+  // 位置が不正で、かつ所有者名がルートでない: 位置を先に検査する。
+  r = expect(606, one_in(1, hex(&"01 61 00"), 41, Bytes.new()), 13);
+  if r != 0 {
+    return r;
+  }
+  // OPT が 2 つ。
+  let two = cat(cat(hdr(0, 0, 0, 2), hex(&"00 00 29 04 d0 00 00 00 00 00 00")), hex(&"00 00 29 04 d0 00 00 00 00 00 00"));
+  r = expect(607, two, 12);
+  if r != 0 {
+    return r;
+  }
+  // OPT が 1 つと、追加セクションの別のレコード。
+  let mixed = cat(cat(hdr(0, 0, 0, 2), hex(&"00 00 29 04 d0 00 00 00 00 00 00")), hex(&"01 61 00 00 01 00 01 00 00 00 3c 00 04 c0 00 02 01"));
+  r = accept(608, mixed);
+  if r != 0 {
+    return r;
+  }
+  // オプション列が RDLENGTH をちょうど分割していない。
+  r = expect(609, one_in(3, hex(&"00"), 41, hex(&"00 0a 00")), 10);
+  if r != 0 {
+    return r;
+  }
+  r = expect(610, one_in(3, hex(&"00"), 41, hex(&"00 0a 00 05 aa")), 10);
+  if r != 0 {
+    return r;
+  }
+  r = expect(611, one_in(3, hex(&"00"), 41, hex(&"00 0a 00 01 aa 00")), 10);
+  if r != 0 {
+    return r;
+  }
+  // 質問の種別 41 は OPT ではない（そのまま通る）。
+  r = accept(612, cat(hdr(1, 0, 0, 0), hex(&"01 61 00 00 29 00 01")));
+  if r != 0 {
+    return r;
+  }
+  return 0;
+}
+
+// 符号化の側の拒否（範囲外・不正な名前・長すぎる文字列やメッセージ）。
+fn txt_msg(strings: List<Bytes>) -> Message
+  intent "TXT を 1 つ持つメッセージを作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut an = List.new();
+  an.push(new_record(name(&"a.example"), 1, 60, RData.Txt(strings)));
+  return new_message(new_header(1, 0), List.new(), an, List.new(), List.new(), None);
+}
+
+fn msg_with_name(n: Bytes) -> Message
+  intent "指定した（検査前の）名前を質問に持つメッセージを作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut qs = List.new();
+  qs.push(new_question(n, 1, 1));
+  return new_message(new_header(1, 0), qs, List.new(), List.new(), List.new(), None);
+}
+
+fn msg_with_rdata(rd: RData) -> Message
+  intent "指定した RDATA を回答に持つメッセージを作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut an = List.new();
+  an.push(new_record(name(&"a.example"), 1, 60, rd));
+  return new_message(new_header(1, 0), List.new(), an, List.new(), List.new(), None);
+}
+
+fn encode_cases() -> Int
+  intent "符号化の拒否の試験"
+  requires none
+  ensures none
+  effects none
+{
+  // TXT の文字列: 255 バイトは通り、256 バイトは拒否される。
+  let mut ok255 = List.new();
+  ok255.push(rep(120, 255));
+  let mut r = match encode_message(&txt_msg(ok255), false) {
+    Ok(w) => 0,
+    Err(e) => 701,
+  };
+  if r != 0 {
+    return r;
+  }
+  let mut bad256 = List.new();
+  bad256.push(rep(120, 256));
+  r = expect_enc(702, txt_msg(bad256), false, 11);
+  if r != 0 {
+    return r;
+  }
+  let mut mixed = List.new();
+  mixed.push(rep(120, 3));
+  mixed.push(rep(120, 300));
+  r = expect_enc(703, txt_msg(mixed), true, 11);
+  if r != 0 {
+    return r;
+  }
+  // TXT が 0 個の文字列。
+  r = expect_enc(704, txt_msg(List.new()), false, 16);
+  if r != 0 {
+    return r;
+  }
+  // 名前: ラベル 64 バイト・名前 256 バイト・終端なし・途中に 0・余り。
+  r = expect_enc(705, msg_with_name(cat(label(64), hex(&"00"))), false, 8);
+  if r != 0 {
+    return r;
+  }
+  let n256 = cat(cat(cat(label(63), label(63)), cat(label(63), label(62))), hex(&"00"));
+  r = expect_enc(706, msg_with_name(n256), true, 9);
+  if r != 0 {
+    return r;
+  }
+  r = expect_enc(707, msg_with_name(hex(&"01 61")), false, 15);
+  if r != 0 {
+    return r;
+  }
+  r = expect_enc(708, msg_with_name(hex(&"01 61 00 00")), false, 15);
+  if r != 0 {
+    return r;
+  }
+  r = expect_enc(709, msg_with_name(Bytes.new()), false, 15);
+  if r != 0 {
+    return r;
+  }
+  r = expect_enc(710, msg_with_name(hex(&"00 01 61 00")), false, 15);
+  if r != 0 {
+    return r;
+  }
+  // 数値の範囲。
+  let h = new_header(65536, 0);
+  r = expect_enc(711, new_message(h, List.new(), List.new(), List.new(), List.new(), None), false, 16);
+  if r != 0 {
+    return r;
+  }
+  let h2 = new_header(0, 0 - 1);
+  r = expect_enc(712, new_message(h2, List.new(), List.new(), List.new(), List.new(), None), false, 16);
+  if r != 0 {
+    return r;
+  }
+  let mut an = List.new();
+  an.push(new_record(name(&"a"), 1, 4294967296, RData.A(1)));
+  r = expect_enc(713, new_message(new_header(1, 0), List.new(), an, List.new(), List.new(), None), false, 16);
+  if r != 0 {
+    return r;
+  }
+  let mut an2 = List.new();
+  an2.push(new_record(name(&"a"), 65536, 1, RData.A(1)));
+  r = expect_enc(714, new_message(new_header(1, 0), List.new(), an2, List.new(), List.new(), None), false, 16);
+  if r != 0 {
+    return r;
+  }
+  r = expect_enc(715, msg_with_rdata(RData.A(4294967296)), false, 16);
+  if r != 0 {
+    return r;
+  }
+  r = expect_enc(716, msg_with_rdata(RData.A(0 - 1)), false, 16);
+  if r != 0 {
+    return r;
+  }
+  r = expect_enc(717, msg_with_rdata(RData.Aaaa(rep(1, 15))), false, 16);
+  if r != 0 {
+    return r;
+  }
+  r = expect_enc(718, msg_with_rdata(RData.Mx(65536, name(&"a"))), false, 16);
+  if r != 0 {
+    return r;
+  }
+  r = expect_enc(719, msg_with_rdata(RData.Caa(256, hex(&"61"), Bytes.new())), false, 16);
+  if r != 0 {
+    return r;
+  }
+  r = expect_enc(720, msg_with_rdata(RData.Opaque(65536, Bytes.new())), false, 16);
+  if r != 0 {
+    return r;
+  }
+  // EDNS: 拡張 rcode・版は 255、フラグは 65535 まで。オプション列が不正。
+  let bad_ext = new_edns(1232, 256, 0, 0, Bytes.new());
+  r = expect_enc(721, new_message(new_header(1, 0), List.new(), List.new(), List.new(), List.new(), Some(bad_ext)), false, 16);
+  if r != 0 {
+    return r;
+  }
+  let bad_opts = new_edns(1232, 0, 0, 0, hex(&"00 0a 00 05 aa"));
+  r = expect_enc(722, new_message(new_header(1, 0), List.new(), List.new(), List.new(), List.new(), Some(bad_opts)), false, 16);
+  if r != 0 {
+    return r;
+  }
+  let ok_ext = new_edns(65535, 255, 255, 65535, hex(&"00 0a 00 01 aa"));
+  r = match encode_message(&new_message(new_header(65535, 65535), List.new(), List.new(), List.new(), List.new(), Some(ok_ext)), true) {
+    Ok(w) => 0,
+    Err(e) => 723,
+  };
+  if r != 0 {
+    return r;
+  }
+  // メッセージ全体が 65,535 バイトを超える。RDATA 65,535 バイトのレコード 1 つでもヘッダーなどで超える。
+  r = expect_enc(724, msg_with_rdata(RData.Opaque(99, rep(1, 65535))), false, 17);
+  if r != 0 {
+    return r;
+  }
+  // RDATA だけで 65,535 バイトを超える。
+  r = expect_enc(725, msg_with_rdata(RData.Opaque(99, rep(1, 65536))), false, 16);
+  if r != 0 {
+    return r;
+  }
+  return 0;
+}
+
+// 長さ l1〜l4（0 は無し）の 'a' のラベルを点でつないだ ASCII のバイト列。
+fn dotted(l1: Int, l2: Int, l3: Int, l4: Int) -> Bytes
+  intent "点区切りの名前の文字列用のバイト列を作る"
+  requires 0 <= l1 && 0 <= l2 && 0 <= l3 && 0 <= l4
+  ensures none
+  effects none
+{
+  let mut b = rep(97, l1);
+  if l2 > 0 {
+    b.push(46);
+    b.extend(&rep(97, l2));
+  }
+  if l3 > 0 {
+    b.push(46);
+    b.extend(&rep(97, l3));
+  }
+  if l4 > 0 {
+    b.push(46);
+    b.extend(&rep(97, l4));
+  }
+  return b;
+}
+
+fn text_of(b: Bytes) -> String
+  intent "ASCII のバイト列を文字列にする"
+  requires none
+  ensures none
+  effects none
+{
+  return b.to_string_utf8().unwrap_or("");
+}
+
+fn name_text_cases() -> Int
+  intent "点区切りの名前の変換の拒否・境界の試験"
+  requires none
+  ensures none
+  effects none
+{
+  let mut r = match from_dotted(&"a..b") {
+    Ok(n) => 801,
+    Err(e) => 0,
+  };
+  if r != 0 {
+    return r;
+  }
+  r = match from_dotted(&".a") {
+    Ok(n) => 802,
+    Err(e) => 0,
+  };
+  if r != 0 {
+    return r;
+  }
+  r = match from_dotted(&"www.example.com.") {
+    Ok(n) => match n == hex(&"03 77 77 77 07 65 78 61 6d 70 6c 65 03 63 6f 6d 00") {
+      true => 0,
+      false => 803,
+    },
+    Err(e) => 803,
+  };
+  if r != 0 {
+    return r;
+  }
+  r = match from_dotted(&".") {
+    Ok(n) => match n == hex(&"00") {
+      true => 0,
+      false => 804,
+    },
+    Err(e) => 804,
+  };
+  if r != 0 {
+    return r;
+  }
+  r = match from_dotted(&"") {
+    Ok(n) => match n == hex(&"00") {
+      true => 0,
+      false => 805,
+    },
+    Err(e) => 805,
+  };
+  if r != 0 {
+    return r;
+  }
+  // ラベル 63 バイトは通り、64 バイトは拒否される。
+  r = match from_dotted(&text_of(dotted(63, 0, 0, 0))) {
+    Ok(n) => 0,
+    Err(e) => 806,
+  };
+  if r != 0 {
+    return r;
+  }
+  r = match from_dotted(&text_of(dotted(64, 0, 0, 0))) {
+    Ok(n) => 807,
+    Err(e) => match error_code(&e) {
+      8 => 0,
+      _ => 807,
+    },
+  };
+  if r != 0 {
+    return r;
+  }
+  // 名前 255 バイト（63・63・63・61）は通り、256 バイト（62）は拒否される。
+  r = match from_dotted(&text_of(dotted(63, 63, 63, 61))) {
+    Ok(n) => 0,
+    Err(e) => 808,
+  };
+  if r != 0 {
+    return r;
+  }
+  r = match from_dotted(&text_of(dotted(63, 63, 63, 62))) {
+    Ok(n) => 809,
+    Err(e) => match error_code(&e) {
+      9 => 0,
+      _ => 809,
+    },
+  };
+  if r != 0 {
+    return r;
+  }
+  return 0;
+}
+
+pub fn run() -> Int
+  intent "拒否試験をすべて実行し、0 か最初に落ちた番号を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let a = header_cases();
+  if a != 0 {
+    return a;
+  }
+  let b = prefix_cases();
+  if b != 0 {
+    return b;
+  }
+  let c = pointer_cases();
+  if c != 0 {
+    return c;
+  }
+  let d = name_cases();
+  if d != 0 {
+    return d;
+  }
+  let e = rdata_cases();
+  if e != 0 {
+    return e;
+  }
+  let f = opt_cases();
+  if f != 0 {
+    return f;
+  }
+  let g = encode_cases();
+  if g != 0 {
+    return g;
+  }
+  let h = name_text_cases();
+  if h != 0 {
+    return h;
+  }
+  return 0;
+}

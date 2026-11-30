@@ -1,0 +1,338 @@
+// 往復試験（ADR 0073 決定 7 第 1 段の完了条件）。
+// 決定 3 の 9 種と未知の種別・EDNS0 の OPT について、符号化→復号で元に戻ること、圧縮あり・なしの両方、
+// 独立した参照実装（dnspython、tools/gen_vectors.py）が作ったワイヤー形式と一致することを確かめる。
+// `run` は 0（全部通った）か、最初に落ちた試験の番号を返す。番号は「ケース番号 × 100 + 観点」。
+
+module dnstest.roundtrip
+  targets server
+  trust none
+
+use dns.decode.decode_message;
+use dns.encode.encode_message;
+use dns.types.Message;
+use dns.types.RData;
+use dns.types.WireError;
+use dns.types.new_header;
+use dns.types.new_message;
+use dns.types.new_question;
+use dns.types.new_record;
+use dnstest.support.hex;
+use dnstest.support.name;
+use dnstest.vectors.c_a;
+use dnstest.vectors.c_aaaa;
+use dnstest.vectors.c_caa;
+use dnstest.vectors.c_cname;
+use dnstest.vectors.c_edns_only;
+use dnstest.vectors.c_multi;
+use dnstest.vectors.c_mx;
+use dnstest.vectors.c_ns;
+use dnstest.vectors.c_opaque;
+use dnstest.vectors.c_opaque_empty;
+use dnstest.vectors.c_soa;
+use dnstest.vectors.c_srv;
+use dnstest.vectors.c_txt;
+use dnstest.vectors.model_a;
+use dnstest.vectors.model_aaaa;
+use dnstest.vectors.model_caa;
+use dnstest.vectors.model_cname;
+use dnstest.vectors.model_edns_only;
+use dnstest.vectors.model_multi;
+use dnstest.vectors.model_mx;
+use dnstest.vectors.model_ns;
+use dnstest.vectors.model_opaque;
+use dnstest.vectors.model_opaque_empty;
+use dnstest.vectors.model_soa;
+use dnstest.vectors.model_srv;
+use dnstest.vectors.model_txt;
+use dnstest.vectors.u_a;
+use dnstest.vectors.u_aaaa;
+use dnstest.vectors.u_caa;
+use dnstest.vectors.u_cname;
+use dnstest.vectors.u_edns_only;
+use dnstest.vectors.u_multi;
+use dnstest.vectors.u_mx;
+use dnstest.vectors.u_ns;
+use dnstest.vectors.u_opaque;
+use dnstest.vectors.u_opaque_empty;
+use dnstest.vectors.u_soa;
+use dnstest.vectors.u_srv;
+use dnstest.vectors.u_txt;
+
+// 1 つのケースを、観点ごとに確かめる。0 なら全部通った。
+fn check_inner(model: &Message, u: &Bytes, c: &Bytes) -> Result<Int, WireError>
+  intent "モデル・参照の非圧縮・参照の圧縮の 3 つを突き合わせる"
+  requires none
+  ensures none
+  effects none
+{
+  // 1: 符号化（圧縮なし）が参照と一致する。
+  let enc_u = encode_message(&model, false)?;
+  if enc_u != u {
+    return Ok(1);
+  }
+  // 2: 参照の非圧縮を復号して符号化し直すと、元に戻る。
+  let dec_u = decode_message(&u)?;
+  if encode_message(&dec_u, false)? != u {
+    return Ok(2);
+  }
+  // 3: 参照の圧縮（dnspython）を復号して非圧縮で符号化すると、参照の非圧縮と一致する。
+  let dec_c = decode_message(&c)?;
+  if encode_message(&dec_c, false)? != u {
+    return Ok(3);
+  }
+  // 4: 自前の圧縮符号化を復号して非圧縮で符号化すると、参照の非圧縮と一致する。
+  let comp = encode_message(&model, true)?;
+  let dec_comp = decode_message(&comp)?;
+  if encode_message(&dec_comp, false)? != u {
+    return Ok(4);
+  }
+  // 5: 圧縮は大きくならない。
+  if comp.byte_len() > u.byte_len() {
+    return Ok(5);
+  }
+  // 6: 圧縮符号化は、復号→圧縮符号化で変わらない（決定的）。
+  if encode_message(&dec_comp, true)? != comp {
+    return Ok(6);
+  }
+  // 7: 参照の圧縮を復号して、自前で圧縮し直したものは、モデルから圧縮したものと一致する。
+  if encode_message(&dec_c, true)? != comp {
+    return Ok(7);
+  }
+  return Ok(0);
+}
+
+fn run_case(id: Int, model: Message, u: Bytes, c: Bytes) -> Int
+  intent "ケース番号付きで往復試験を行う。0 なら成功、そうでなければ ケース番号 × 100 + 観点（失敗は 99）"
+  requires 1 <= id
+  ensures none
+  effects none
+{
+  return match check_inner(&model, &u, &c) {
+    Ok(k) => match k {
+      0 => 0,
+      _ => id * 100 + k,
+    },
+    Err(e) => id * 100 + 99,
+  };
+}
+
+// 圧縮が効いている（小さくなる）ことを、重複の多いメッセージで確かめる。
+fn compression_shrinks() -> Result<Int, WireError>
+  intent "名前が重なるメッセージでは、圧縮すると小さくなる"
+  requires none
+  ensures none
+  effects none
+{
+  let m = model_multi();
+  let plain = encode_message(&m, false)?;
+  let packed = encode_message(&m, true)?;
+  if packed.byte_len() + 40 > plain.byte_len() {
+    return Ok(1);
+  }
+  return Ok(0);
+}
+
+// 復号した値の中身を、いくつか直接確かめる。
+fn fields_inner() -> Result<Int, WireError>
+  intent "復号したメッセージの欄を直接確かめる"
+  requires none
+  ensures none
+  effects none
+{
+  let m = decode_message(&c_multi())?;
+  if m.header.id != 4660 || m.header.flags != 33152 {
+    return Ok(1);
+  }
+  if m.questions.len() != 1 || m.answers.len() != 3 || m.authority.len() != 1 || m.additional.len() != 2 {
+    return Ok(2);
+  }
+  let ok = match m.edns {
+    Some(x) => x.udp_size == 1232 && x.flags == 32768 && x.options.byte_len() == 12,
+    None => false,
+  };
+  if !ok {
+    return Ok(3);
+  }
+  return Ok(0);
+}
+
+fn fields() -> Int
+  intent "欄の試験。0 なら成功"
+  requires none
+  ensures none
+  effects none
+{
+  return match fields_inner() {
+    Ok(k) => k,
+    Err(e) => 99,
+  };
+}
+
+// 名前 "h<i>.example" を持つ A レコードを count 個並べた回答（所有者は互いに異なる。末尾 "example" が共有される）。
+fn many_answers(count: Int, extra_len: Int) -> Message
+  intent "多数のレコードを持つメッセージを作る（大きいオフセットへのポインタを使わせる）"
+  requires 0 <= count && 0 <= extra_len
+  ensures none
+  effects none
+{
+  let mut qs = List.new();
+  qs.push(new_question(name(&"host.example.com"), 1, 1));
+  let mut an = List.new();
+  let mut i = 0;
+  while i < count {
+    an.push(new_record(uniq_name(i), 1, 60, RData.A(i)));
+    an.push(new_record(uniq_name(i), 1, 60, RData.Opaque(99, rep_byte(7, extra_len))));
+    i = i + 1;
+  }
+  return new_message(new_header(1, 33152), qs, an, List.new(), List.new(), None);
+}
+
+// "u<2 桁の数>.test" のワイヤー形式。i ごとに異なる（0 <= i < 100）。
+fn uniq_name(i: Int) -> Bytes
+  intent "i ごとに異なる名前を作る"
+  requires 0 <= i && i < 100
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  b.push(3);
+  b.push(117);
+  b.push(48 + i / 10);
+  b.push(48 + i % 10);
+  b.push(4);
+  b.extend(&hex(&"74 65 73 74 00"));
+  return b;
+}
+
+fn rep_byte(byte: Int, n: Int) -> Bytes
+  intent "同じバイトを n 個並べる"
+  requires 0 <= byte && byte <= 255 && 0 <= n
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  let mut i = 0;
+  while i < n {
+    b.push(byte);
+    i = i + 1;
+  }
+  return b;
+}
+
+// 圧縮のポインタの宛先が 256 以上・16,384 以上になる場合の往復。
+fn large_offsets_inner() -> Result<Int, WireError>
+  intent "大きいオフセットへのポインタを使うメッセージの往復を確かめる"
+  requires none
+  ensures none
+  effects none
+{
+  // 最初のレコードより後ろ（オフセット 256 以上）で、別の名前が先頭の名前の末尾を指す。
+  let m = many_answers(30, 40);
+  let plain = encode_message(&m, false)?;
+  let packed = encode_message(&m, true)?;
+  if decode_message(&packed)? != decode_message(&plain)? {
+    return Ok(1);
+  }
+  if encode_message(&decode_message(&packed)?, false)? != plain {
+    return Ok(2);
+  }
+  // 16,384 バイトを超えた後の名前は、宛先が範囲外のため新しく書く（ポインタにしない）が、前方の名前へは指せる。
+  let big = many_answers(2, 20000);
+  let big_plain = encode_message(&big, false)?;
+  let big_packed = encode_message(&big, true)?;
+  if encode_message(&decode_message(&big_packed)?, false)? != big_plain {
+    return Ok(3);
+  }
+  if big_packed.byte_len() >= big_plain.byte_len() {
+    return Ok(4);
+  }
+  return Ok(0);
+}
+
+fn large_offsets() -> Int
+  intent "大きいオフセットの試験。0 なら成功"
+  requires none
+  ensures none
+  effects none
+{
+  return match large_offsets_inner() {
+    Ok(k) => k,
+    Err(e) => 99,
+  };
+}
+
+pub fn run() -> Int
+  intent "往復試験をすべて実行し、0 か最初に落ちた番号を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut r = run_case(1, model_a(), u_a(), c_a());
+  if r != 0 {
+    return r;
+  }
+  r = run_case(2, model_aaaa(), u_aaaa(), c_aaaa());
+  if r != 0 {
+    return r;
+  }
+  r = run_case(3, model_ns(), u_ns(), c_ns());
+  if r != 0 {
+    return r;
+  }
+  r = run_case(4, model_cname(), u_cname(), c_cname());
+  if r != 0 {
+    return r;
+  }
+  r = run_case(5, model_soa(), u_soa(), c_soa());
+  if r != 0 {
+    return r;
+  }
+  r = run_case(6, model_mx(), u_mx(), c_mx());
+  if r != 0 {
+    return r;
+  }
+  r = run_case(7, model_txt(), u_txt(), c_txt());
+  if r != 0 {
+    return r;
+  }
+  r = run_case(8, model_srv(), u_srv(), c_srv());
+  if r != 0 {
+    return r;
+  }
+  r = run_case(9, model_caa(), u_caa(), c_caa());
+  if r != 0 {
+    return r;
+  }
+  r = run_case(10, model_opaque(), u_opaque(), c_opaque());
+  if r != 0 {
+    return r;
+  }
+  r = run_case(11, model_opaque_empty(), u_opaque_empty(), c_opaque_empty());
+  if r != 0 {
+    return r;
+  }
+  r = run_case(12, model_multi(), u_multi(), c_multi());
+  if r != 0 {
+    return r;
+  }
+  r = run_case(13, model_edns_only(), u_edns_only(), c_edns_only());
+  if r != 0 {
+    return r;
+  }
+  let s = match compression_shrinks() {
+    Ok(k) => k,
+    Err(e) => 99,
+  };
+  if s != 0 {
+    return 1400 + s;
+  }
+  let f = fields();
+  if f != 0 {
+    return 1500 + f;
+  }
+  let l = large_offsets();
+  if l != 0 {
+    return 1600 + l;
+  }
+  return 0;
+}

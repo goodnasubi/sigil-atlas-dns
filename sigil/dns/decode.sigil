@@ -1,0 +1,392 @@
+// DNS メッセージの復号（RFC 1035・RFC 6891）。ADR 0073 決定 2・7 第 1 段。
+// 入力は信頼しない。どの入力でも、長さの検査をしてから読み、失敗は WireError で返す（異常停止しない）。
+// 圧縮ポインタは「同じメッセージ内の、読み取り中の名前より前にある名前」だけを指せる（RFC 1035 §4.1.4）。
+// ポインタの連鎖は 16 回までで、連鎖の各ポインタは、直前の部分の開始位置より前を指さなければならない。
+
+module dns.decode
+  targets server
+  trust none
+
+use dns.types.Edns;
+use dns.types.Message;
+use dns.types.RData;
+use dns.types.Record;
+use dns.types.WireError;
+use dns.types.new_edns;
+use dns.types.new_header;
+use dns.types.new_message;
+use dns.types.new_question;
+use dns.types.new_record;
+
+// 1 つのリソースレコードの読み取り結果。OPT は Edns として別に持つ。
+enum Item {
+  Rr(Record),
+  Opt(Edns),
+}
+
+fn slice_of(b: &Bytes, start: Int, end: Int) -> Result<Bytes, WireError>
+  intent "Bytes の一部を複製する。範囲外なら途中切れ"
+  requires none
+  ensures none
+  effects none
+{
+  if start < 0 || end < start || end > b.byte_len() {
+    return Err(WireError.Truncated);
+  }
+  return b.slice(start, end).map_err(|e| WireError.Truncated);
+}
+
+// 2 バイトのビッグエンディアン。
+fn u16_at(b: &Bytes, p: Int) -> Result<Int, WireError>
+  intent "2 バイトの数を読む。足りなければ途中切れ"
+  requires none
+  ensures none
+  effects none
+{
+  let hi = b.get(p).ok_or(WireError.Truncated)?;
+  let lo = b.get(p + 1).ok_or(WireError.Truncated)?;
+  return Ok(hi * 256 + lo);
+}
+
+// 4 バイトのビッグエンディアン。
+fn u32_at(b: &Bytes, p: Int) -> Result<Int, WireError>
+  intent "4 バイトの数を読む。足りなければ途中切れ"
+  requires none
+  ensures none
+  effects none
+{
+  let hi = u16_at(&b, p)?;
+  let lo = u16_at(&b, p + 2)?;
+  return Ok(hi * 65536 + lo);
+}
+
+// 圧縮を展開した名前を読む。戻り値は（ワイヤー形式の名前、名前の次の位置）。次の位置は、元の位置から見た、最初のポインタの直後か終端の 0 の直後。
+fn read_name(b: &Bytes, start: Int) -> Result<(Bytes, Int), WireError>
+  intent "圧縮された名前を読み、展開したワイヤー形式と次の位置を返す"
+  requires 0 <= start
+  ensures none
+  effects none
+{
+  let total = b.byte_len();
+  let mut out = Bytes.new();
+  let mut pos = start;
+  let mut after = 0 - 1;
+  let mut seg = start;
+  let mut hops = 0;
+  let mut done = false;
+  while !done {
+    let len = b.get(pos).ok_or(WireError.Truncated)?;
+    if len == 0 {
+      out.push(0);
+      if after < 0 {
+        after = pos + 1;
+      }
+      done = true;
+    } else {
+      if len >= 192 {
+        let lo = b.get(pos + 1).ok_or(WireError.Truncated)?;
+        let target = (len - 192) * 256 + lo;
+        if target >= total {
+          return Err(WireError.PointerOutOfMessage);
+        }
+        if target > pos {
+          return Err(WireError.ForwardPointer);
+        }
+        if target >= seg {
+          return Err(WireError.PointerLoop);
+        }
+        if hops >= 16 {
+          return Err(WireError.ChainTooLong);
+        }
+        if after < 0 {
+          after = pos + 2;
+        }
+        hops = hops + 1;
+        seg = target;
+        pos = target;
+      } else {
+        if len >= 64 {
+          return Err(WireError.LabelTooLong);
+        }
+        let end = pos + 1 + len;
+        if end > total {
+          return Err(WireError.Truncated);
+        }
+        if out.byte_len() + 1 + len + 1 > 255 {
+          return Err(WireError.NameTooLong);
+        }
+        let part = slice_of(&b, pos, end)?;
+        out.extend(&part);
+        pos = end;
+      }
+    }
+  }
+  return Ok((out, after));
+}
+
+// RDATA の中で名前を読む。名前が RDATA の終わり（end）を超えたら RDLENGTH の不一致。
+fn name_in(b: &Bytes, p: Int, end: Int) -> Result<(Bytes, Int), WireError>
+  intent "RDATA の範囲内で名前を読む"
+  requires 0 <= p
+  ensures none
+  effects none
+{
+  if p >= end {
+    return Err(WireError.RdlengthMismatch);
+  }
+  let (name, next) = read_name(&b, p)?;
+  if next > end {
+    return Err(WireError.RdlengthMismatch);
+  }
+  return Ok((name, next));
+}
+
+// RDATA の範囲内で n バイトを読めるかを確かめ、読んだ後の位置を返す。
+fn need(p: Int, n: Int, end: Int) -> Result<Int, WireError>
+  intent "RDATA の範囲内に n バイトあるかを確かめる"
+  requires 0 <= n
+  ensures none
+  effects none
+{
+  if p + n > end {
+    return Err(WireError.RdlengthMismatch);
+  }
+  return Ok(p + n);
+}
+
+// RDATA の最後まで読み切ったことを確かめる。
+fn finish(p: Int, end: Int) -> Result<Int, WireError>
+  intent "RDATA を過不足なく読み切ったかを確かめる"
+  requires none
+  ensures none
+  effects none
+{
+  if p != end {
+    return Err(WireError.RdlengthMismatch);
+  }
+  return Ok(end);
+}
+
+fn read_txt(b: &Bytes, start: Int, end: Int) -> Result<RData, WireError>
+  intent "TXT の RDATA を読む（1 つ以上の文字列）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut strings = List.new();
+  let mut p = start;
+  while p < end {
+    let len = b.get(p).ok_or(WireError.Truncated)?;
+    let next = need(p + 1, len, end)?;
+    strings.push(slice_of(&b, p + 1, next)?);
+    p = next;
+  }
+  if strings.len() == 0 {
+    return Err(WireError.RdlengthMismatch);
+  }
+  return Ok(RData.Txt(strings));
+}
+
+fn read_caa(b: &Bytes, start: Int, end: Int) -> Result<RData, WireError>
+  intent "CAA の RDATA を読む（フラグ・タグ・値）"
+  requires none
+  ensures none
+  effects none
+{
+  let p1 = need(start, 2, end)?;
+  let flags = b.get(start).ok_or(WireError.Truncated)?;
+  let tag_len = b.get(start + 1).ok_or(WireError.Truncated)?;
+  let p2 = need(p1, tag_len, end)?;
+  let tag = slice_of(&b, p1, p2)?;
+  let value = slice_of(&b, p2, end)?;
+  return Ok(RData.Caa(flags, tag, value));
+}
+
+fn read_soa(b: &Bytes, start: Int, end: Int) -> Result<RData, WireError>
+  intent "SOA の RDATA を読む"
+  requires none
+  ensures none
+  effects none
+{
+  let (mname, p1) = name_in(&b, start, end)?;
+  let (rname, p2) = name_in(&b, p1, end)?;
+  let p3 = need(p2, 20, end)?;
+  let serial = u32_at(&b, p2)?;
+  let refresh = u32_at(&b, p2 + 4)?;
+  let retry = u32_at(&b, p2 + 8)?;
+  let expire = u32_at(&b, p2 + 12)?;
+  let minimum = u32_at(&b, p2 + 16)?;
+  finish(p3, end)?;
+  return Ok(RData.Soa(mname, rname, serial, refresh, retry, expire, minimum));
+}
+
+fn read_rdata(b: &Bytes, rtype: Int, start: Int, end: Int) -> Result<RData, WireError>
+  intent "RDATA を種別に従って読む。読み切れなければ RDLENGTH の不一致"
+  requires 0 <= start && start <= end
+  ensures none
+  effects none
+{
+  if rtype == 1 {
+    let p = need(start, 4, end)?;
+    finish(p, end)?;
+    return Ok(RData.A(u32_at(&b, start)?));
+  }
+  if rtype == 28 {
+    let p = need(start, 16, end)?;
+    finish(p, end)?;
+    return Ok(RData.Aaaa(slice_of(&b, start, end)?));
+  }
+  if rtype == 2 {
+    let (n, p) = name_in(&b, start, end)?;
+    finish(p, end)?;
+    return Ok(RData.Ns(n));
+  }
+  if rtype == 5 {
+    let (n, p) = name_in(&b, start, end)?;
+    finish(p, end)?;
+    return Ok(RData.Cname(n));
+  }
+  if rtype == 6 {
+    return read_soa(&b, start, end);
+  }
+  if rtype == 15 {
+    let p1 = need(start, 2, end)?;
+    let pref = u16_at(&b, start)?;
+    let (n, p2) = name_in(&b, p1, end)?;
+    finish(p2, end)?;
+    return Ok(RData.Mx(pref, n));
+  }
+  if rtype == 16 {
+    return read_txt(&b, start, end);
+  }
+  if rtype == 33 {
+    let p1 = need(start, 6, end)?;
+    let prio = u16_at(&b, start)?;
+    let weight = u16_at(&b, start + 2)?;
+    let port = u16_at(&b, start + 4)?;
+    let (n, p2) = name_in(&b, p1, end)?;
+    finish(p2, end)?;
+    return Ok(RData.Srv(prio, weight, port, n));
+  }
+  if rtype == 257 {
+    return read_caa(&b, start, end);
+  }
+  return Ok(RData.Opaque(rtype, slice_of(&b, start, end)?));
+}
+
+// OPT のオプション列（コード 2 バイト・長さ 2 バイト・値）が、RDATA をちょうど分割していることを確かめる。
+pub fn check_options(b: &Bytes, start: Int, end: Int) -> Result<Int, WireError>
+  intent "OPT のオプション列を検査する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut p = start;
+  while p < end {
+    let p1 = need(p, 4, end)?;
+    let len = u16_at(&b, p + 2)?;
+    p = need(p1, len, end)?;
+  }
+  return Ok(end);
+}
+
+// セクション番号: 1 = 回答、2 = 権限、3 = 追加。
+fn read_item(b: &Bytes, start: Int, section: Int) -> Result<(Item, Int), WireError>
+  intent "リソースレコードを 1 つ読む。OPT は追加セクションだけで受ける"
+  requires 0 <= start
+  ensures none
+  effects none
+{
+  let (name, p1) = read_name(&b, start)?;
+  let rtype = u16_at(&b, p1)?;
+  let rclass = u16_at(&b, p1 + 2)?;
+  let ttl = u32_at(&b, p1 + 4)?;
+  let rdlen = u16_at(&b, p1 + 8)?;
+  let rstart = p1 + 10;
+  let rend = rstart + rdlen;
+  if rend > b.byte_len() {
+    return Err(WireError.Truncated);
+  }
+  if rtype == 41 {
+    if section != 3 {
+      return Err(WireError.BadOptPosition);
+    }
+    if name.byte_len() != 1 {
+      return Err(WireError.OptOwnerNotRoot);
+    }
+    check_options(&b, rstart, rend)?;
+    let options = slice_of(&b, rstart, rend)?;
+    let edns = new_edns(rclass, ttl / 16777216, ttl / 65536 % 256, ttl % 65536, options);
+    return Ok((Item.Opt(edns), rend));
+  }
+  let rdata = read_rdata(&b, rtype, rstart, rend)?;
+  return Ok((Item.Rr(new_record(name, rclass, ttl, rdata)), rend));
+}
+
+// セクションの件数分を読む。追加セクション以外では OPT が来たら BadOptPosition になる。
+fn read_section(b: &Bytes, start: Int, count: Int, section: Int, list: &mut List<Record>, edns: &mut Option<Edns>) -> Result<Int, WireError>
+  intent "1 つのセクションのリソースレコードを読み、次の位置を返す"
+  requires 0 <= start && 0 <= count
+  ensures none
+  effects none
+{
+  let mut p = start;
+  let mut i = 0;
+  while i < count {
+    let (item, next) = read_item(&b, p, section)?;
+    match item {
+      Item.Rr(r) => {
+        list.push(r);
+      }
+      Item.Opt(e) => {
+        if edns.is_some() {
+          return Err(WireError.MultipleOpt);
+        }
+        edns = Some(e);
+      }
+    }
+    p = next;
+    i = i + 1;
+  }
+  return Ok(p);
+}
+
+pub fn decode_message(b: &Bytes) -> Result<Message, WireError>
+  intent "DNS メッセージを復号する。どんな入力でも異常停止せず、失敗は WireError で返す"
+  requires none
+  ensures none
+  effects none
+{
+  let total = b.byte_len();
+  if total < 12 {
+    return Err(WireError.BadLength);
+  }
+  let id = u16_at(&b, 0)?;
+  let flags = u16_at(&b, 2)?;
+  let qd = u16_at(&b, 4)?;
+  let an = u16_at(&b, 6)?;
+  let ns = u16_at(&b, 8)?;
+  let ar = u16_at(&b, 10)?;
+  let mut p = 12;
+  let mut questions = List.new();
+  let mut i = 0;
+  while i < qd {
+    let (name, p1) = read_name(&b, p)?;
+    let qtype = u16_at(&b, p1)?;
+    let qclass = u16_at(&b, p1 + 2)?;
+    questions.push(new_question(name, qtype, qclass));
+    p = p1 + 4;
+    i = i + 1;
+  }
+  let mut answers = List.new();
+  let mut authority = List.new();
+  let mut additional = List.new();
+  let mut edns = None;
+  p = read_section(&b, p, an, 1, &mut answers, &mut edns)?;
+  p = read_section(&b, p, ns, 2, &mut authority, &mut edns)?;
+  p = read_section(&b, p, ar, 3, &mut additional, &mut edns)?;
+  if p != total {
+    return Err(WireError.Trailing);
+  }
+  return Ok(new_message(new_header(id, flags), questions, answers, authority, additional, edns));
+}

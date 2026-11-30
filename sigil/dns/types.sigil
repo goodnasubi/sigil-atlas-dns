@@ -1,0 +1,223 @@
+// DNS メッセージの型（ADR 0073 決定 7、第 1 段）。
+// 名前は、圧縮を展開した「ワイヤー形式」の Bytes（長さ付きラベルの並びと末尾の 0 の 1 バイト、全体で最大 255 バイト）で持つ。
+// 構造体は他のモジュールからリテラルで作れない（ADR 0021 決定 4）ため、作る関数を `new_*` として公開する。
+
+module dns.types
+  targets server
+  trust none
+
+// 符号化・復号の失敗。復号で出るものは、応答の rcode にすると、すべて形式エラー（FORMERR = 1）である。
+pub enum WireError {
+  // 長さの不正: メッセージがヘッダー（12 バイト）に満たない。
+  BadLength,
+  // 途中切れ: 読む途中でメッセージが終わった。
+  Truncated,
+  // ポインタ循環: ポインタが、自分を含む名前の読み取り中の部分を指している。
+  PointerLoop,
+  // 余り: 宣言した件数を読み終えた後に、余分なバイトが残っている。
+  Trailing,
+  // 前方参照: ポインタが、自分より後ろを指している。
+  ForwardPointer,
+  // ポインタ連鎖の回数が上限（16 回）を超えた。
+  ChainTooLong,
+  // メッセージ外: ポインタが、メッセージの長さ以上を指している。
+  PointerOutOfMessage,
+  // ラベルが 63 バイトを超える（長さバイトの上位 2 ビットが 01・10 の予約型も含む）。
+  LabelTooLong,
+  // 名前が 255 バイト（ワイヤー形式）を超える。表記の 253 バイトに当たる。
+  NameTooLong,
+  // RDLENGTH と RDATA の中身が合わない。
+  RdlengthMismatch,
+  // TXT の 1 文字列が 255 バイトを超える（符号化の側でだけ起こる）。
+  TxtStringTooLong,
+  // OPT が 2 つ以上ある。
+  MultipleOpt,
+  // OPT が追加セクション以外にある。
+  BadOptPosition,
+  // OPT の所有者名がルートでない。
+  OptOwnerNotRoot,
+  // ワイヤー形式として不正な名前（符号化の側でだけ起こる）。
+  InvalidName,
+  // 数値が範囲外（符号化の側でだけ起こる）。
+  ValueOutOfRange,
+  // 件数が 65,535 を超える、またはメッセージ全体が 65,535 バイトを超える（符号化の側でだけ起こる）。
+  MessageTooLarge,
+}
+
+pub fn error_code(e: &WireError) -> Int
+  intent "失敗の種類ごとに固有の番号を返す（試験で種類を照合するため）"
+  requires none
+  ensures 1 <= result && result <= 17
+  effects none
+{
+  return match e {
+    WireError.BadLength => 1,
+    WireError.Truncated => 2,
+    WireError.PointerLoop => 3,
+    WireError.Trailing => 4,
+    WireError.ForwardPointer => 5,
+    WireError.ChainTooLong => 6,
+    WireError.PointerOutOfMessage => 7,
+    WireError.LabelTooLong => 8,
+    WireError.NameTooLong => 9,
+    WireError.RdlengthMismatch => 10,
+    WireError.TxtStringTooLong => 11,
+    WireError.MultipleOpt => 12,
+    WireError.BadOptPosition => 13,
+    WireError.OptOwnerNotRoot => 14,
+    WireError.InvalidName => 15,
+    WireError.ValueOutOfRange => 16,
+    WireError.MessageTooLarge => 17,
+  };
+}
+
+pub fn error_rcode(e: &WireError) -> Int
+  intent "失敗を応答の rcode に写す。復号の失敗はすべて形式エラー（1）である"
+  requires none
+  ensures result == 1
+  effects none
+{
+  return match e {
+    WireError.BadLength => 1,
+    WireError.Truncated => 1,
+    WireError.PointerLoop => 1,
+    WireError.Trailing => 1,
+    WireError.ForwardPointer => 1,
+    WireError.ChainTooLong => 1,
+    WireError.PointerOutOfMessage => 1,
+    WireError.LabelTooLong => 1,
+    WireError.NameTooLong => 1,
+    WireError.RdlengthMismatch => 1,
+    WireError.TxtStringTooLong => 1,
+    WireError.MultipleOpt => 1,
+    WireError.BadOptPosition => 1,
+    WireError.OptOwnerNotRoot => 1,
+    WireError.InvalidName => 1,
+    WireError.ValueOutOfRange => 1,
+    WireError.MessageTooLarge => 1,
+  };
+}
+
+// 名前（ワイヤー形式の Bytes）を持つ RDATA の型。決定 3 の 9 種と、それ以外を不透明に持つ Opaque（種別・RDATA の順）。
+pub enum RData {
+  A(Int),
+  Aaaa(Bytes),
+  Ns(Bytes),
+  Cname(Bytes),
+  // 主の名前・責任者の名前・シリアル・更新間隔・再試行間隔・期限・否定応答の TTL。
+  Soa(Bytes, Bytes, Int, Int, Int, Int, Int),
+  // 優先度・交換先の名前。
+  Mx(Int, Bytes),
+  // 1 つ以上の文字列（各 255 バイト以下）。
+  Txt(List<Bytes>),
+  // 優先度・重み・ポート・目的の名前。
+  Srv(Int, Int, Int, Bytes),
+  // フラグ・タグ・値。
+  Caa(Int, Bytes, Bytes),
+  // 種別（0〜65535）と RDATA をそのまま持つ。ANY（255）・AXFR（252）・未知の種別をここで扱う。
+  Opaque(Int, Bytes),
+}
+
+pub struct Header {
+  id: Int,
+  // 16 ビットのフラグ全体（QR・OPCODE・AA・TC・RD・RA・Z・RCODE の下位 4 ビットを含む）。
+  flags: Int,
+}
+
+pub struct Question {
+  name: Bytes,
+  qtype: Int,
+  qclass: Int,
+}
+
+pub struct Record {
+  name: Bytes,
+  rclass: Int,
+  ttl: Int,
+  rdata: RData,
+}
+
+// EDNS0 の OPT 擬似レコード（RFC 6891）。クラスが UDP ペイロードの大きさ、TTL が拡張 rcode・版・フラグ。
+pub struct Edns {
+  udp_size: Int,
+  ext_rcode: Int,
+  version: Int,
+  flags: Int,
+  // 検査済みの（コード 2 バイト・長さ 2 バイト・値）の並び。
+  options: Bytes,
+}
+
+pub struct Message {
+  header: Header,
+  questions: List<Question>,
+  answers: List<Record>,
+  authority: List<Record>,
+  additional: List<Record>,
+  edns: Option<Edns>,
+}
+
+pub fn new_header(id: Int, flags: Int) -> Header
+  intent "ヘッダーを作る"
+  requires none
+  ensures none
+  effects none
+{
+  return Header { id: id, flags: flags };
+}
+
+pub fn new_question(name: Bytes, qtype: Int, qclass: Int) -> Question
+  intent "質問を作る"
+  requires none
+  ensures none
+  effects none
+{
+  return Question { name: name, qtype: qtype, qclass: qclass };
+}
+
+pub fn new_record(name: Bytes, rclass: Int, ttl: Int, rdata: RData) -> Record
+  intent "リソースレコードを作る"
+  requires none
+  ensures none
+  effects none
+{
+  return Record { name: name, rclass: rclass, ttl: ttl, rdata: rdata };
+}
+
+pub fn new_edns(udp_size: Int, ext_rcode: Int, version: Int, flags: Int, options: Bytes) -> Edns
+  intent "EDNS0 の OPT を作る"
+  requires none
+  ensures none
+  effects none
+{
+  return Edns { udp_size: udp_size, ext_rcode: ext_rcode, version: version, flags: flags, options: options };
+}
+
+pub fn new_message(header: Header, questions: List<Question>, answers: List<Record>, authority: List<Record>, additional: List<Record>, edns: Option<Edns>) -> Message
+  intent "メッセージを作る"
+  requires none
+  ensures none
+  effects none
+{
+  return Message { header: header, questions: questions, answers: answers, authority: authority, additional: additional, edns: edns };
+}
+
+// RDATA の種別番号。Opaque は持っている種別を返す。
+pub fn rdata_type(r: &RData) -> Int
+  intent "RDATA の種別番号を返す"
+  requires none
+  ensures 0 <= result
+  effects none
+{
+  return match r {
+    RData.A(a) => 1,
+    RData.Ns(n) => 2,
+    RData.Cname(n) => 5,
+    RData.Soa(m, r2, s, f, t, e, x) => 6,
+    RData.Mx(p, n) => 15,
+    RData.Txt(l) => 16,
+    RData.Aaaa(a) => 28,
+    RData.Srv(p, w, o, n) => 33,
+    RData.Caa(f, t, v) => 257,
+    RData.Opaque(t, d) => t,
+  };
+}
