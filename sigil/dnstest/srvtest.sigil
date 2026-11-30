@@ -1,0 +1,1559 @@
+// サーバーの統合試験（ループバック。ADR 0073 決定 7 第 3 段の完了条件）。
+// UDP と TCP の両方で、既知の問い合わせに第 2 段のゾーンモデルどおりの応答が返ること、TC と TCP での再問い合わせ、
+// UDP・TCP の不正な入力、内部ゾーンの許可リスト、RRL を確かめる。サーバーも客も同じプログラムのタスクで動かす。
+// `run` は 0 か、最初に落ちた番号を返す。
+
+module dnstest.srvtest
+  targets server
+  trust none
+
+use dns.addr.parse_cidr;
+use dns.encode.encode_message;
+use dns.server.bind_tcp;
+use dns.server.bind_udp;
+use dns.server.serve_with;
+use dns.server.server_new;
+use dns.server.tcp_loop;
+use dns.server.udp_loop;
+use dns.types.new_header;
+use dns.types.new_message;
+use dns.types.new_question;
+use dnstest.srvclient.framed;
+use dnstest.srvclient.is_summary;
+use dnstest.srvclient.query_bytes;
+use dnstest.srvclient.read_eof;
+use dnstest.srvclient.read_message;
+use dnstest.srvclient.summarize;
+use dnstest.srvclient.udp_ask;
+use dnstest.srvdata.server_store;
+use dnstest.srvdata.test_config;
+use dnstest.support.name;
+
+// 1 件の問い合わせの期待: （名前、種別、rcode、AA、回答の数、権威の数、追加の数）。
+fn udp_check(port: Int, id: Int, qname: &String, qtype: Int, rcode: Int, aa: Bool, an: Int, ns: Int, ar: Int) -> Int
+  intent "UDP で問い合わせて、応答の要約が期待どおりかを確かめる。0 なら通った、そうでなければ id"
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  let q = query_bytes(id, &qname, qtype, 0 - 1);
+  return match udp_ask(port, &q, 2000) {
+    Some(r) => match is_summary(&summarize(&r), id, rcode, aa, false, an, ns, ar) {
+      true => 0,
+      false => id,
+    },
+    None => id,
+  };
+}
+
+fn table_udp(port: Int) -> Int
+  intent "UDP の問い合わせの表"
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  let mut r = udp_check(port, 101, &"web.example.com", 1, 0, true, 1, 0, 0);
+  if r != 0 {
+    return r;
+  }
+  // CNAME の連鎖（a → b → c → web → A）。
+  r = udp_check(port, 102, &"a.example.com", 1, 0, true, 4, 0, 0);
+  if r != 0 {
+    return r;
+  }
+  // NODATA（NOERROR・SOA）。NXDOMAIN（SOA）。
+  r = udp_check(port, 103, &"web.example.com", 15, 0, true, 0, 1, 0);
+  if r != 0 {
+    return r;
+  }
+  r = udp_check(port, 104, &"nothere.example.com", 1, 3, true, 0, 1, 0);
+  if r != 0 {
+    return r;
+  }
+  // ワイルドカード。
+  r = udp_check(port, 105, &"x.wild.example.com", 1, 0, true, 1, 0, 0);
+  if r != 0 {
+    return r;
+  }
+  // 委任（AA なし。権威セクションに NS 2 つ、追加セクションに glue の A と AAAA）。
+  r = udp_check(port, 106, &"host.sub.example.com", 1, 0, false, 0, 2, 2);
+  if r != 0 {
+    return r;
+  }
+  // ゾーンの外は REFUSED。ANY は NOTIMP。ゾーン転送は REFUSED。
+  r = udp_check(port, 107, &"example.org", 1, 5, false, 0, 0, 0);
+  if r != 0 {
+    return r;
+  }
+  r = udp_check(port, 108, &"web.example.com", 255, 4, false, 0, 0, 0);
+  if r != 0 {
+    return r;
+  }
+  r = udp_check(port, 109, &"example.com", 252, 5, false, 0, 0, 0);
+  if r != 0 {
+    return r;
+  }
+  r = udp_check(port, 110, &"example.com", 251, 5, false, 0, 0, 0);
+  if r != 0 {
+    return r;
+  }
+  // 内部ゾーン: 許可リスト（既定はループバック）に入る接続元には答える。
+  r = udp_check(port, 111, &"sigix.sigil.internal", 1, 0, true, 1, 0, 0);
+  if r != 0 {
+    return r;
+  }
+  r = udp_check(port, 112, &"nothere.sigil.internal", 1, 3, true, 0, 1, 0);
+  if r != 0 {
+    return r;
+  }
+  return 0;
+}
+
+// 表の問い合わせ数（table_udp の件数）。
+fn table_size() -> Int
+  intent "UDP の表の件数"
+  requires none
+  ensures none
+  effects none
+{
+  return 12;
+}
+
+fn udp_table_run_inner() -> Int
+  intent "UDP のサーバーを起動して、表を実行する"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  return task.scope(|s| {
+    match server_store() {
+      Ok(store) => {
+        let cfg = test_config();
+        let srv = server_new(&cfg, store);
+        match bind_udp(&cfg) {
+          Ok(sock) => {
+            let port = sock.local_port();
+            let mut owned = sock;
+            let h = s.spawn(move || udp_loop(&mut owned, &srv, 12));
+            let r = table_udp(port);
+            let handled = h.join();
+            if r != 0 {
+              return r;
+            }
+            if handled != 12 {
+              return 1000 + handled;
+            }
+            return 0;
+          }
+          Err(e) => {
+            return 998;
+          }
+        }
+      }
+      Err(e) => {
+        return 999;
+      }
+    }
+  });
+}
+
+// udp_table_run を、時間の上限つきで実行する。上限を超えたら、サーバーや客が止まっているので、取り消して 9000 台の番号を返す。
+fn udp_table_run() -> Int
+  intent "統合試験を時間の上限（20000 ミリ秒）つきで実行する"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  return match task.timeout(20000, || udp_table_run_inner()) {
+    Some(r) => r,
+    None => 9000,
+  };
+}
+
+// TCP: 1 つの接続に問い合わせを順に送り、長さ前置きつきの応答の要約が期待どおりかを確かめる。
+fn tcp_check(c: &mut TcpClient, id: Int, qname: &String, qtype: Int, rcode: Int, aa: Bool, an: Int, ns: Int, ar: Int) -> Int
+  intent "TCP で問い合わせて、応答の要約が期待どおりかを確かめる。0 なら通った、そうでなければ id"
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  let q = query_bytes(id, &qname, qtype, 0 - 1);
+  match c.write_all(&framed(&q)) {
+    Ok(u) => {}
+    Err(e) => {
+      return id;
+    }
+  }
+  return match read_message(&mut c, 2000) {
+    Some(r) => match is_summary(&summarize(&r), id, rcode, aa, false, an, ns, ar) {
+      true => 0,
+      false => id,
+    },
+    None => id,
+  };
+}
+
+// 接続が閉じられている（次の読み取りが EOF）か。wait_ms までに閉じられなければ false。
+fn closed_by_server(c: &mut TcpClient, wait_ms: Int) -> Bool
+  intent "サーバーが接続を閉じたか（wait_ms までに EOF になるか。時間切れは false）"
+  requires 1 <= wait_ms
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  return read_eof(&mut c, wait_ms);
+}
+
+fn table_tcp(c: &mut TcpClient) -> Int
+  intent "TCP の問い合わせの表（UDP と同じ表。1 つの接続で順に）"
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  let mut r = tcp_check(&mut c, 201, &"web.example.com", 1, 0, true, 1, 0, 0);
+  if r != 0 {
+    return r;
+  }
+  r = tcp_check(&mut c, 202, &"a.example.com", 1, 0, true, 4, 0, 0);
+  if r != 0 {
+    return r;
+  }
+  r = tcp_check(&mut c, 203, &"web.example.com", 15, 0, true, 0, 1, 0);
+  if r != 0 {
+    return r;
+  }
+  r = tcp_check(&mut c, 204, &"nothere.example.com", 1, 3, true, 0, 1, 0);
+  if r != 0 {
+    return r;
+  }
+  r = tcp_check(&mut c, 205, &"x.wild.example.com", 1, 0, true, 1, 0, 0);
+  if r != 0 {
+    return r;
+  }
+  r = tcp_check(&mut c, 206, &"host.sub.example.com", 1, 0, false, 0, 2, 2);
+  if r != 0 {
+    return r;
+  }
+  r = tcp_check(&mut c, 207, &"example.org", 1, 5, false, 0, 0, 0);
+  if r != 0 {
+    return r;
+  }
+  r = tcp_check(&mut c, 208, &"web.example.com", 255, 4, false, 0, 0, 0);
+  if r != 0 {
+    return r;
+  }
+  r = tcp_check(&mut c, 211, &"sigix.sigil.internal", 1, 0, true, 1, 0, 0);
+  if r != 0 {
+    return r;
+  }
+  r = tcp_check(&mut c, 212, &"nothere.sigil.internal", 1, 3, true, 0, 1, 0);
+  if r != 0 {
+    return r;
+  }
+  // TCP でも大きな応答（770 バイト弱）はそのまま返る（TC にならない）。
+  let q = query_bytes(220, &"big.example.com", 16, 0 - 1);
+  match c.write_all(&framed(&q)) {
+    Ok(u) => {}
+    Err(e) => {
+      return 220;
+    }
+  }
+  return match read_message(&mut c, 2000) {
+    Some(rb) => match is_summary(&summarize(&rb), 220, 0, true, false, 1, 0, 0) && rb.byte_len() > 700 {
+      true => 0,
+      false => 220,
+    },
+    None => 220,
+  };
+}
+
+// 接続して、表を実行し、ゾーン転送（AXFR・IXFR）が REFUSED で、拒否のあとに接続が閉じられることを確かめる。
+fn tcp_table_client(port: Int) -> Int
+  intent "TCP のクライアント: 表とゾーン転送の拒否"
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  match net.connect(&"127.0.0.1", port) {
+    Ok(c0) => {
+      let mut c = c0;
+      let r = table_tcp(&mut c);
+      if r != 0 {
+        return r;
+      }
+      return 0;
+    }
+    Err(e) => {
+      return 299;
+    }
+  }
+}
+
+fn axfr_client(port: Int, qtype: Int, id: Int) -> Int
+  intent "ゾーン転送の問い合わせが REFUSED で、拒否のあとに接続が閉じられることを確かめる"
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  match net.connect(&"127.0.0.1", port) {
+    Ok(c0) => {
+      let mut c = c0;
+      let r = tcp_check(&mut c, id, &"example.com", qtype, 5, false, 0, 0, 0);
+      if r != 0 {
+        return r;
+      }
+      if !closed_by_server(&mut c, 2000) {
+        return id + 1000;
+      }
+      return 0;
+    }
+    Err(e) => {
+      return id + 2000;
+    }
+  }
+}
+
+fn tcp_table_run_inner() -> Int
+  intent "TCP のサーバーを起動して、表とゾーン転送の拒否を確かめる"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  return task.scope(|s| {
+    match server_store() {
+      Ok(store) => {
+        let cfg = test_config();
+        let srv = server_new(&cfg, store);
+        match bind_tcp(&cfg) {
+          Ok(l) => {
+            let port = l.local_port();
+            let h = s.spawn(move || tcp_loop(&l, &srv, 3));
+            let mut r = tcp_table_client(port);
+            if r == 0 {
+              r = axfr_client(port, 252, 301);
+            }
+            if r == 0 {
+              r = axfr_client(port, 251, 302);
+            }
+            let accepted = h.join();
+            if r != 0 {
+              return r;
+            }
+            if accepted != 3 {
+              return 1100 + accepted;
+            }
+            return 0;
+          }
+          Err(e) => {
+            return 998;
+          }
+        }
+      }
+      Err(e) => {
+        return 999;
+      }
+    }
+  });
+}
+
+// tcp_table_run を、時間の上限つきで実行する。上限を超えたら、サーバーや客が止まっているので、取り消して 9000 台の番号を返す。
+fn tcp_table_run() -> Int
+  intent "統合試験を時間の上限（20000 ミリ秒）つきで実行する"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  return match task.timeout(20000, || tcp_table_run_inner()) {
+    Some(r) => r,
+    None => 9000,
+  };
+}
+
+fn send_raw(cl: &mut UdpClient, port: Int, data: &Bytes) -> Bool
+  intent "UDP のデータグラムを 1 つ送る。送れたら true"
+  requires none
+  ensures none
+  effects net.client, task.suspend
+{
+  return match cl.send_to(&data, &"127.0.0.1", port) {
+    Ok(u) => true,
+    Err(e) => false,
+  };
+}
+
+// 1 つ受け取る（wait_ms まで）。来なければ None。
+fn recv_one(cl: &mut UdpClient, wait_ms: Int) -> Option<Bytes>
+  intent "UDP のデータグラムを 1 つ受け取る"
+  requires 1 <= wait_ms
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  return match task.timeout(wait_ms, || cl.recv_from(65507)) {
+    Some(r) => match r {
+      Ok((d, h, p)) => Some(d),
+      Err(e) => None,
+    },
+    None => None,
+  };
+}
+
+fn zeros(n: Int) -> Bytes
+  intent "n バイトの 0"
+  requires 0 <= n
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  let mut i = 0;
+  while i < n {
+    b.push(0);
+    i = i + 1;
+  }
+  return b;
+}
+
+// ヘッダー（ID・フラグ・質問 1 つの件数）だけで本体がない、復号できないデータグラム。
+fn broken_header(id: Int, flags: Int) -> Bytes
+  intent "ヘッダーだけの（質問の件数が 1 で本体がない）メッセージ"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  b.push_u16_be(id);
+  b.push_u16_be(flags);
+  b.push_u16_be(1);
+  b.push_u16_be(0);
+  b.push_u16_be(0);
+  b.push_u16_be(0);
+  return b;
+}
+
+// 受信の上限を小さく（512）した UDP のサーバーに、不正なデータグラムを送り、落ちずに次の問い合わせに答えることを確かめる。
+fn udp_bad_client(port: Int) -> Int
+  intent "不正なデータグラムの後でも、問い合わせに答えることを確かめる"
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  match net.udp_open() {
+    Ok(c0) => {
+      let mut cl = c0;
+      // 応答しない: 空・ヘッダーに満たない・受信の上限（512）を超える・応答（QR 付き）。
+      if !send_raw(&mut cl, port, &Bytes.new()) || !send_raw(&mut cl, port, &zeros(5)) || !send_raw(&mut cl, port, &zeros(600)) || !send_raw(&mut cl, port, &broken_header(1, 32768)) {
+        return 1;
+      }
+      // 復号できないが ID が読めるメッセージは FORMERR（質問なし）。
+      if !send_raw(&mut cl, port, &broken_header(48879, 0)) {
+        return 2;
+      }
+      let q = query_bytes(4660, &"web.example.com", 1, 0 - 1);
+      if !send_raw(&mut cl, port, &q) {
+        return 3;
+      }
+      // 最初の応答は FORMERR（ID 0xBEEF）。それより前の 4 つには応答がない。
+      match recv_one(&mut cl, 2000) {
+        Some(r) => {
+          if !is_summary(&summarize(&r), 48879, 1, false, false, 0, 0, 0) {
+            return 4;
+          }
+        }
+        None => {
+          return 5;
+        }
+      }
+      match recv_one(&mut cl, 2000) {
+        Some(r) => {
+          if !is_summary(&summarize(&r), 4660, 0, true, false, 1, 0, 0) {
+            return 6;
+          }
+        }
+        None => {
+          return 7;
+        }
+      }
+      // 余分な応答はない。
+      match recv_one(&mut cl, 150) {
+        Some(r) => {
+          return 8;
+        }
+        None => {}
+      }
+      return 0;
+    }
+    Err(e) => {
+      return 9;
+    }
+  }
+}
+
+fn udp_bad_run_inner() -> Int
+  intent "UDP の不正な入力の試験"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  return task.scope(|s| {
+    match server_store() {
+      Ok(store) => {
+        let mut cfg = test_config();
+        cfg.udp_max = 512;
+        let srv = server_new(&cfg, store);
+        match bind_udp(&cfg) {
+          Ok(sock) => {
+            let port = sock.local_port();
+            let mut owned = sock;
+            let h = s.spawn(move || udp_loop(&mut owned, &srv, 6));
+            let r = udp_bad_client(port);
+            let handled = h.join();
+            if r != 0 {
+              return 500 + r;
+            }
+            if handled != 6 {
+              return 1200 + handled;
+            }
+            return 0;
+          }
+          Err(e) => {
+            return 998;
+          }
+        }
+      }
+      Err(e) => {
+        return 999;
+      }
+    }
+  });
+}
+
+// udp_bad_run を、時間の上限つきで実行する。上限を超えたら、サーバーや客が止まっているので、取り消して 9000 台の番号を返す。
+fn udp_bad_run() -> Int
+  intent "統合試験を時間の上限（20000 ミリ秒）つきで実行する"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  return match task.timeout(20000, || udp_bad_run_inner()) {
+    Some(r) => r,
+    None => 9000,
+  };
+}
+
+// 受信の上限ちょうど（65,507 バイト）のデータグラムを受けても落ちず、次の問い合わせに答える。
+fn udp_max_client(port: Int) -> Int
+  intent "上限ちょうどのデータグラムの後でも、問い合わせに答えることを確かめる"
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  match net.udp_open() {
+    Ok(c0) => {
+      let mut cl = c0;
+      // ID 0x4242・質問 0 件のヘッダーのあとが 0 のデータグラム。余りがあるので復号に失敗し、FORMERR で答える。
+      let mut big = Bytes.new();
+      big.push_u16_be(16962);
+      big.push_u16_be(0);
+      big.extend(&zeros(65507 - 4));
+      if big.byte_len() != 65507 {
+        return 1;
+      }
+      if !send_raw(&mut cl, port, &big) {
+        return 2;
+      }
+      match recv_one(&mut cl, 2000) {
+        Some(r) => {
+          if !is_summary(&summarize(&r), 16962, 1, false, false, 0, 0, 0) {
+            return 3;
+          }
+        }
+        None => {
+          return 4;
+        }
+      }
+      let q = query_bytes(4660, &"web.example.com", 1, 0 - 1);
+      if !send_raw(&mut cl, port, &q) {
+        return 5;
+      }
+      match recv_one(&mut cl, 2000) {
+        Some(r) => {
+          if !is_summary(&summarize(&r), 4660, 0, true, false, 1, 0, 0) {
+            return 6;
+          }
+        }
+        None => {
+          return 7;
+        }
+      }
+      return 0;
+    }
+    Err(e) => {
+      return 8;
+    }
+  }
+}
+
+fn udp_max_run_inner() -> Int
+  intent "UDP の受信の上限ちょうどの試験"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  return task.scope(|s| {
+    match server_store() {
+      Ok(store) => {
+        let cfg = test_config();
+        let srv = server_new(&cfg, store);
+        match bind_udp(&cfg) {
+          Ok(sock) => {
+            let port = sock.local_port();
+            let mut owned = sock;
+            let h = s.spawn(move || udp_loop(&mut owned, &srv, 2));
+            let r = udp_max_client(port);
+            let handled = h.join();
+            if r != 0 {
+              return 600 + r;
+            }
+            if handled != 2 {
+              return 1300 + handled;
+            }
+            return 0;
+          }
+          Err(e) => {
+            return 998;
+          }
+        }
+      }
+      Err(e) => {
+        return 999;
+      }
+    }
+  });
+}
+
+// udp_max_run を、時間の上限つきで実行する。上限を超えたら、サーバーや客が止まっているので、取り消して 9000 台の番号を返す。
+fn udp_max_run() -> Int
+  intent "統合試験を時間の上限（20000 ミリ秒）つきで実行する"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  return match task.timeout(20000, || udp_max_run_inner()) {
+    Some(r) => r,
+    None => 9000,
+  };
+}
+
+// TC: UDP（EDNS0 なし、上限 512）では大きな応答が切り詰められ TC になり、EDNS0 で大きさを名乗れば収まる。TC のあと TCP で再問い合わせすると完全な応答が返る。
+fn tc_client(udp_port: Int, tcp_port: Int) -> Int
+  intent "TC と TCP での再問い合わせを確かめる"
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  // EDNS0 なし: TC（回答なし。AA は残る）。
+  let q1 = query_bytes(701, &"big.example.com", 16, 0 - 1);
+  match udp_ask(udp_port, &q1, 2000) {
+    Some(r) => {
+      if !is_summary(&summarize(&r), 701, 0, true, true, 0, 0, 0) || r.byte_len() > 512 {
+        return 1;
+      }
+    }
+    None => {
+      return 2;
+    }
+  }
+  // EDNS0 で 1,232 を名乗れば収まる（OPT が付くので追加が 1）。
+  let q2 = query_bytes(702, &"big.example.com", 16, 1232);
+  match udp_ask(udp_port, &q2, 2000) {
+    Some(r) => {
+      if !is_summary(&summarize(&r), 702, 0, true, false, 1, 0, 0) || r.byte_len() <= 700 || r.byte_len() > 1232 {
+        return 3;
+      }
+    }
+    None => {
+      return 4;
+    }
+  }
+  // 600 バイトを名乗っても、応答（770 バイト弱）は収まらず TC。
+  let q3 = query_bytes(703, &"big.example.com", 16, 600);
+  match udp_ask(udp_port, &q3, 2000) {
+    Some(r) => {
+      if !is_summary(&summarize(&r), 703, 0, true, true, 0, 0, 0) || r.byte_len() > 600 {
+        return 5;
+      }
+    }
+    None => {
+      return 6;
+    }
+  }
+  // TC のあと、TCP で再問い合わせすると、完全な応答が返る。
+  match net.connect(&"127.0.0.1", tcp_port) {
+    Ok(c0) => {
+      let mut c = c0;
+      let r = tcp_check(&mut c, 704, &"big.example.com", 16, 0, true, 1, 0, 0);
+      if r != 0 {
+        return 7;
+      }
+    }
+    Err(e) => {
+      return 8;
+    }
+  }
+  return 0;
+}
+
+fn tc_run_inner() -> Int
+  intent "TC の統合試験"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  return task.scope(|s| {
+    match server_store() {
+      Ok(store) => {
+        let cfg = test_config();
+        let srv = server_new(&cfg, store);
+        let srv2 = srv.clone();
+        match bind_udp(&cfg) {
+          Ok(sock) => {
+            match bind_tcp(&cfg) {
+              Ok(l) => {
+                let udp_port = sock.local_port();
+                let tcp_port = l.local_port();
+                let mut owned = sock;
+                let hu = s.spawn(move || udp_loop(&mut owned, &srv, 3));
+                let ht = s.spawn(move || tcp_loop(&l, &srv2, 1));
+                let r = tc_client(udp_port, tcp_port);
+                let a = hu.join();
+                let b = ht.join();
+                if r != 0 {
+                  return 700 + r;
+                }
+                if a != 3 || b != 1 {
+                  return 1400 + a * 10 + b;
+                }
+                return 0;
+              }
+              Err(e) => {
+                return 997;
+              }
+            }
+          }
+          Err(e) => {
+            return 998;
+          }
+        }
+      }
+      Err(e) => {
+        return 999;
+      }
+    }
+  });
+}
+
+// tc_run を、時間の上限つきで実行する。上限を超えたら、サーバーや客が止まっているので、取り消して 9000 台の番号を返す。
+fn tc_run() -> Int
+  intent "統合試験を時間の上限（20000 ミリ秒）つきで実行する"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  return match task.timeout(20000, || tc_run_inner()) {
+    Some(r) => r,
+    None => 9000,
+  };
+}
+
+// 経過のミリ秒（単調時計）。
+fn now_ms() -> Int
+  intent "単調時計のミリ秒"
+  requires none
+  ensures none
+  effects clock
+{
+  return clock.monotonic_nanos().unwrap_or(0) / 1000000;
+}
+
+// TCP の不正・断片の試験。アイドル期限は 300 ミリ秒に設定している。
+fn tcp_bad_client(port: Int) -> Int
+  intent "TCP の不正な長さ・断片・パイプライン・アイドル切断を確かめる"
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  // 1: 長さ 0 の前置き。サーバーは応答せず接続を閉じる。
+  match net.connect(&"127.0.0.1", port) {
+    Ok(c0) => {
+      let mut c = c0;
+      let mut zero = Bytes.new();
+      zero.push_u16_be(0);
+      match c.write_all(&zero) {
+        Ok(u) => {}
+        Err(e) => {
+          return 1;
+        }
+      }
+      let started = now_ms();
+      if !closed_by_server(&mut c, 2000) || now_ms() - started > 150 {
+        return 2;
+      }
+    }
+    Err(e) => {
+      return 3;
+    }
+  }
+  // 2: 長さがヘッダー（12 バイト）に満たない（5 バイト）。応答せず閉じる。
+  match net.connect(&"127.0.0.1", port) {
+    Ok(c0) => {
+      let mut c = c0;
+      let mut short = Bytes.new();
+      short.push_u16_be(5);
+      short.extend(&zeros(5));
+      match c.write_all(&short) {
+        Ok(u) => {}
+        Err(e) => {
+          return 4;
+        }
+      }
+      let started = now_ms();
+      if !closed_by_server(&mut c, 2000) || now_ms() - started > 150 {
+        return 5;
+      }
+    }
+    Err(e) => {
+      return 6;
+    }
+  }
+  // 3: 長さ 65,535 の前置きと、実際には短い本体（100 バイト）のまま、客が切断する。サーバーは待ち続けずに終わる（試験の最後の合流で確かめる）。
+  match net.connect(&"127.0.0.1", port) {
+    Ok(c0) => {
+      let mut c = c0;
+      let mut cut = Bytes.new();
+      cut.push_u16_be(65535);
+      cut.extend(&zeros(100));
+      match c.write_all(&cut) {
+        Ok(u) => {}
+        Err(e) => {
+          return 7;
+        }
+      }
+    }
+    Err(e) => {
+      return 8;
+    }
+  }
+  // 4: 正しい問い合わせの後ろに余分な 1 バイト（次のメッセージの長さ前置きの前半）。最初の応答は返り、残りは待たされたあとアイドル期限で閉じられる。
+  match net.connect(&"127.0.0.1", port) {
+    Ok(c0) => {
+      let mut c = c0;
+      let q = query_bytes(801, &"web.example.com", 1, 0 - 1);
+      let mut wire = framed(&q);
+      wire.push(0);
+      match c.write_all(&wire) {
+        Ok(u) => {}
+        Err(e) => {
+          return 9;
+        }
+      }
+      match read_message(&mut c, 2000) {
+        Some(r) => {
+          if !is_summary(&summarize(&r), 801, 0, true, false, 1, 0, 0) {
+            return 10;
+          }
+        }
+        None => {
+          return 11;
+        }
+      }
+      if !closed_by_server(&mut c, 2000) {
+        return 12;
+      }
+    }
+    Err(e) => {
+      return 13;
+    }
+  }
+  // 5: パイプライン（1 回の書き込みで 3 つの問い合わせ）。応答は順に 3 つ返る。
+  match net.connect(&"127.0.0.1", port) {
+    Ok(c0) => {
+      let mut c = c0;
+      let mut wire = framed(&query_bytes(811, &"web.example.com", 1, 0 - 1));
+      wire.extend(&framed(&query_bytes(812, &"nothere.example.com", 1, 0 - 1)));
+      wire.extend(&framed(&query_bytes(813, &"example.org", 1, 0 - 1)));
+      match c.write_all(&wire) {
+        Ok(u) => {}
+        Err(e) => {
+          return 14;
+        }
+      }
+      match read_message(&mut c, 2000) {
+        Some(r) => {
+          if !is_summary(&summarize(&r), 811, 0, true, false, 1, 0, 0) {
+            return 15;
+          }
+        }
+        None => {
+          return 16;
+        }
+      }
+      match read_message(&mut c, 2000) {
+        Some(r) => {
+          if !is_summary(&summarize(&r), 812, 3, true, false, 0, 1, 0) {
+            return 17;
+          }
+        }
+        None => {
+          return 18;
+        }
+      }
+      match read_message(&mut c, 2000) {
+        Some(r) => {
+          if !is_summary(&summarize(&r), 813, 5, false, false, 0, 0, 0) {
+            return 19;
+          }
+        }
+        None => {
+          return 20;
+        }
+      }
+    }
+    Err(e) => {
+      return 21;
+    }
+  }
+  // 6: 長さ前置きの 2 バイトが 1 バイトずつ分かれて届く（間に他のタスクへ譲る）。本体も 3 つに分けて送る。
+  match net.connect(&"127.0.0.1", port) {
+    Ok(c0) => {
+      let mut c = c0;
+      let q = query_bytes(821, &"web.example.com", 1, 0 - 1);
+      let wire = framed(&q);
+      let mut sent = 0;
+      while sent < wire.byte_len() {
+        let end = match sent < 2 {
+          true => sent + 1,
+          false => match sent + 20 < wire.byte_len() {
+            true => sent + 20,
+            false => wire.byte_len(),
+          },
+        };
+        let part = wire.slice(sent, end).unwrap_or(Bytes.new());
+        match c.write_all(&part) {
+          Ok(u) => {}
+          Err(e) => {
+            return 22;
+          }
+        }
+        task.yield();
+        task.yield();
+        sent = end;
+      }
+      match read_message(&mut c, 2000) {
+        Some(r) => {
+          if !is_summary(&summarize(&r), 821, 0, true, false, 1, 0, 0) {
+            return 23;
+          }
+        }
+        None => {
+          return 24;
+        }
+      }
+    }
+    Err(e) => {
+      return 25;
+    }
+  }
+  // 7: 最大の長さ（65,535 バイト）のメッセージを受け付ける。ID 0x7777・質問 0 件のヘッダーのあとが 0 で、余りがあるので FORMERR で答える。
+  match net.connect(&"127.0.0.1", port) {
+    Ok(c0) => {
+      let mut c = c0;
+      let mut big = Bytes.new();
+      big.push_u16_be(65535);
+      big.push_u16_be(30583);
+      big.push_u16_be(0);
+      big.extend(&zeros(65535 - 4));
+      match c.write_all(&big) {
+        Ok(u) => {}
+        Err(e) => {
+          return 26;
+        }
+      }
+      match read_message(&mut c, 2000) {
+        Some(r) => {
+          if !is_summary(&summarize(&r), 30583, 1, false, false, 0, 0, 0) {
+            return 27;
+          }
+        }
+        None => {
+          return 28;
+        }
+      }
+    }
+    Err(e) => {
+      return 29;
+    }
+  }
+  // 8: 長さ前置きだけを送って本体を送らない接続（slowloris）は、アイドル期限（300 ミリ秒）で切られる。
+  match net.connect(&"127.0.0.1", port) {
+    Ok(c0) => {
+      let mut c = c0;
+      let started = now_ms();
+      let mut prefix = Bytes.new();
+      prefix.push_u16_be(40);
+      match c.write_all(&prefix) {
+        Ok(u) => {}
+        Err(e) => {
+          return 30;
+        }
+      }
+      if !closed_by_server(&mut c, 3000) {
+        return 31;
+      }
+      let waited = now_ms() - started;
+      if waited < 250 || waited > 2500 {
+        return 32;
+      }
+    }
+    Err(e) => {
+      return 33;
+    }
+  }
+  // 9: 何も送らない接続も、アイドル期限で切られる。
+  match net.connect(&"127.0.0.1", port) {
+    Ok(c0) => {
+      let mut c = c0;
+      let started = now_ms();
+      if !closed_by_server(&mut c, 3000) {
+        return 34;
+      }
+      let waited = now_ms() - started;
+      if waited < 250 || waited > 2500 {
+        return 35;
+      }
+    }
+    Err(e) => {
+      return 36;
+    }
+  }
+  return 0;
+}
+
+fn tcp_bad_run_inner() -> Int
+  intent "TCP の不正・断片の試験"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  return task.scope(|s| {
+    match server_store() {
+      Ok(store) => {
+        let mut cfg = test_config();
+        cfg.tcp_idle_ms = 300;
+        let srv = server_new(&cfg, store);
+        match bind_tcp(&cfg) {
+          Ok(l) => {
+            let port = l.local_port();
+            let h = s.spawn(move || tcp_loop(&l, &srv, 9));
+            let r = tcp_bad_client(port);
+            let accepted = h.join();
+            if r != 0 {
+              return 800 + r;
+            }
+            if accepted != 9 {
+              return 1500 + accepted;
+            }
+            return 0;
+          }
+          Err(e) => {
+            return 998;
+          }
+        }
+      }
+      Err(e) => {
+        return 999;
+      }
+    }
+  });
+}
+
+// tcp_bad_run を、時間の上限つきで実行する。上限を超えたら、サーバーや客が止まっているので、取り消して 9000 台の番号を返す。
+fn tcp_bad_run() -> Int
+  intent "統合試験を時間の上限（20000 ミリ秒）つきで実行する"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  return match task.timeout(20000, || tcp_bad_run_inner()) {
+    Some(r) => r,
+    None => 9000,
+  };
+}
+
+// 許可リスト外（許可リストを 10.0.0.0/8 だけにして、ループバックを許可外にする）から: 内部名は存在しても存在しなくても REFUSED、公開ゾーンには答える。
+fn acl_client(udp_port: Int, tcp_port: Int) -> Int
+  intent "許可リスト外からの問い合わせを確かめる（UDP と TCP）"
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  let mut r = udp_check(udp_port, 901, &"sigix.sigil.internal", 1, 5, false, 0, 0, 0);
+  if r != 0 {
+    return r;
+  }
+  r = udp_check(udp_port, 902, &"nothere.sigil.internal", 1, 5, false, 0, 0, 0);
+  if r != 0 {
+    return r;
+  }
+  r = udp_check(udp_port, 903, &"sigil.internal", 6, 5, false, 0, 0, 0);
+  if r != 0 {
+    return r;
+  }
+  r = udp_check(udp_port, 904, &"web.example.com", 1, 0, true, 1, 0, 0);
+  if r != 0 {
+    return r;
+  }
+  match net.connect(&"127.0.0.1", tcp_port) {
+    Ok(c0) => {
+      let mut c = c0;
+      r = tcp_check(&mut c, 911, &"sigix.sigil.internal", 1, 5, false, 0, 0, 0);
+      if r != 0 {
+        return r;
+      }
+      r = tcp_check(&mut c, 912, &"nothere.sigil.internal", 1, 5, false, 0, 0, 0);
+      if r != 0 {
+        return r;
+      }
+      r = tcp_check(&mut c, 913, &"web.example.com", 1, 0, true, 1, 0, 0);
+      if r != 0 {
+        return r;
+      }
+    }
+    Err(e) => {
+      return 920;
+    }
+  }
+  return 0;
+}
+
+fn acl_run_inner() -> Int
+  intent "内部ゾーンの許可リストの統合試験"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  return task.scope(|s| {
+    match server_store() {
+      Ok(store) => {
+        let mut cfg = test_config();
+        let mut only_ten = List.new();
+        match parse_cidr(&"10.0.0.0/8") {
+          Some(c) => {
+            only_ten.push(c);
+          }
+          None => {}
+        }
+        cfg.allow = only_ten;
+        let srv = server_new(&cfg, store);
+        let srv2 = srv.clone();
+        match bind_udp(&cfg) {
+          Ok(sock) => {
+            match bind_tcp(&cfg) {
+              Ok(l) => {
+                let udp_port = sock.local_port();
+                let tcp_port = l.local_port();
+                let mut owned = sock;
+                let hu = s.spawn(move || udp_loop(&mut owned, &srv, 4));
+                let ht = s.spawn(move || tcp_loop(&l, &srv2, 1));
+                let r = acl_client(udp_port, tcp_port);
+                let a = hu.join();
+                let b = ht.join();
+                if r != 0 {
+                  return 900 + r;
+                }
+                if a != 4 || b != 1 {
+                  return 1600 + a * 10 + b;
+                }
+                return 0;
+              }
+              Err(e) => {
+                return 997;
+              }
+            }
+          }
+          Err(e) => {
+            return 998;
+          }
+        }
+      }
+      Err(e) => {
+        return 999;
+      }
+    }
+  });
+}
+
+// acl_run を、時間の上限つきで実行する。上限を超えたら、サーバーや客が止まっているので、取り消して 9000 台の番号を返す。
+fn acl_run() -> Int
+  intent "統合試験を時間の上限（20000 ミリ秒）つきで実行する"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  return match task.timeout(20000, || acl_run_inner()) {
+    Some(r) => r,
+    None => 9000,
+  };
+}
+
+// RRL（毎窓 3 応答）: UDP と TCP は、同じ接続元の同じ計数を共有する。UDP 2 つと TCP 1 つが答えられ（3 つ目まで）、そのあとの UDP も TCP も破棄される。
+fn rrl_client(udp_port: Int, tcp_port: Int) -> Int
+  intent "RRL の上限（毎窓 3 応答）と、UDP・TCP での共有を確かめる"
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  let mut r = udp_check(udp_port, 951, &"web.example.com", 1, 0, true, 1, 0, 0);
+  if r != 0 {
+    return r;
+  }
+  r = udp_check(udp_port, 952, &"web.example.com", 1, 0, true, 1, 0, 0);
+  if r != 0 {
+    return r;
+  }
+  match net.connect(&"127.0.0.1", tcp_port) {
+    Ok(c0) => {
+      let mut c = c0;
+      // TCP の最初の問い合わせが 3 つ目の応答。
+      r = tcp_check(&mut c, 953, &"web.example.com", 1, 0, true, 1, 0, 0);
+      if r != 0 {
+        return r;
+      }
+      // 4 つ目（UDP）と 5 つ目（TCP）は、同じ窓の中なので破棄される（応答が来ない）。
+      let q4 = query_bytes(954, &"web.example.com", 1, 0 - 1);
+      match udp_ask(udp_port, &q4, 300) {
+        Some(x) => {
+          return 954;
+        }
+        None => {}
+      }
+      let q5 = query_bytes(955, &"web.example.com", 1, 0 - 1);
+      match c.write_all(&framed(&q5)) {
+        Ok(u) => {}
+        Err(e) => {
+          return 955;
+        }
+      }
+      match read_message(&mut c, 300) {
+        Some(x) => {
+          return 956;
+        }
+        None => {}
+      }
+    }
+    Err(e) => {
+      return 957;
+    }
+  }
+  return 0;
+}
+
+fn rrl_run_inner() -> Int
+  intent "RRL の統合試験"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  return task.scope(|s| {
+    match server_store() {
+      Ok(store) => {
+        let mut cfg = test_config();
+        cfg.rrl_limit = 3;
+        cfg.tcp_idle_ms = 700;
+        let srv = server_new(&cfg, store);
+        let srv2 = srv.clone();
+        match bind_udp(&cfg) {
+          Ok(sock) => {
+            match bind_tcp(&cfg) {
+              Ok(l) => {
+                let udp_port = sock.local_port();
+                let tcp_port = l.local_port();
+                let mut owned = sock;
+                let hu = s.spawn(move || udp_loop(&mut owned, &srv, 3));
+                let ht = s.spawn(move || tcp_loop(&l, &srv2, 1));
+                let r = rrl_client(udp_port, tcp_port);
+                let a = hu.join();
+                let b = ht.join();
+                if r != 0 {
+                  return 950 + r;
+                }
+                if a != 3 || b != 1 {
+                  return 1700 + a * 10 + b;
+                }
+                return 0;
+              }
+              Err(e) => {
+                return 997;
+              }
+            }
+          }
+          Err(e) => {
+            return 998;
+          }
+        }
+      }
+      Err(e) => {
+        return 999;
+      }
+    }
+  });
+}
+
+// rrl_run を、時間の上限つきで実行する。上限を超えたら、サーバーや客が止まっているので、取り消して 9000 台の番号を返す。
+fn rrl_run() -> Int
+  intent "統合試験を時間の上限（20000 ミリ秒）つきで実行する"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  return match task.timeout(20000, || rrl_run_inner()) {
+    Some(r) => r,
+    None => 9000,
+  };
+}
+
+// 設定どおりの待ち受け（serve_with）: 設定のポート 0 で待ち受け、決まったポートが ready で届き、UDP と TCP の両方が答える。不正な設定は何も開かずに -1。
+fn serve_with_run_inner() -> Int
+  intent "serve_with の統合試験"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  return task.scope(|s| {
+    match server_store() {
+      Ok(store) => {
+        let cfg = test_config();
+        let (tx, rx) = task.channel();
+        let h = s.spawn(move || serve_with(&cfg, &store, 1, 1, &tx));
+        let udp_port = rx.recv();
+        let tcp_port = rx.recv();
+        let mut code = udp_check(udp_port, 971, &"web.example.com", 1, 0, true, 1, 0, 0);
+        if code == 0 {
+          match net.connect(&"127.0.0.1", tcp_port) {
+            Ok(c0) => {
+              let mut c = c0;
+              code = tcp_check(&mut c, 972, &"web.example.com", 1, 0, true, 1, 0, 0);
+            }
+            Err(e) => {
+              code = 973;
+            }
+          }
+        }
+        let served = h.join();
+        if code != 0 {
+          return code;
+        }
+        if served != 2 {
+          return 1800 + served;
+        }
+        return 0;
+      }
+      Err(e) => {
+        return 999;
+      }
+    }
+  });
+}
+
+// serve_with_run を、時間の上限つきで実行する。上限を超えたら、サーバーや客が止まっているので、取り消して 9000 台の番号を返す。
+fn serve_with_run() -> Int
+  intent "統合試験を時間の上限（20000 ミリ秒）つきで実行する"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  return match task.timeout(20000, || serve_with_run_inner()) {
+    Some(r) => r,
+    None => 9000,
+  };
+}
+
+// 設定の検査と待ち受けのポート: 不正な設定は -1、使用中のポートは開けない（設定のポートが使われている）。
+fn config_run() -> Int
+  intent "設定の検査と、設定のポートの試験"
+  requires none
+  ensures none
+  effects clock, net.server, task
+{
+  let (tx, rx) = task.channel();
+  match server_store() {
+    Ok(store) => {
+      let mut bad = test_config();
+      bad.rrl_limit = 0;
+      if serve_with(&bad, &store, 1, 1, &tx) != 0 - 1 {
+        return 1;
+      }
+      let mut bad2 = test_config();
+      bad2.tcp_max_conns = 4097;
+      if serve_with(&bad2, &store, 1, 1, &tx) != 0 - 1 {
+        return 2;
+      }
+      let mut bad3 = test_config();
+      bad3.udp_max = 65508;
+      if serve_with(&bad3, &store, 1, 1, &tx) != 0 - 1 {
+        return 3;
+      }
+      // 空いているポートで開き、同じポートをもう一度開こうとすると失敗する。
+      let cfg = test_config();
+      match bind_udp(&cfg) {
+        Ok(sock) => {
+          let mut again = test_config();
+          again.udp_port = sock.local_port();
+          match bind_udp(&again) {
+            Ok(x) => {
+              return 4;
+            }
+            Err(e) => {}
+          }
+        }
+        Err(e) => {
+          return 5;
+        }
+      }
+      match bind_tcp(&cfg) {
+        Ok(l) => {
+          let mut again = test_config();
+          again.tcp_port = l.local_port();
+          match bind_tcp(&again) {
+            Ok(x) => {
+              return 6;
+            }
+            Err(e) => {}
+          }
+        }
+        Err(e) => {
+          return 7;
+        }
+      }
+      return 0;
+    }
+    Err(e) => {
+      return 999;
+    }
+  }
+}
+
+// たくさんの質問を持つ問い合わせ（FORMERR は質問をすべて写すので、応答が上限を超えうる）にも、上限（512）に収まる TC の応答を返す。
+fn udp_many_client(port: Int) -> Int
+  intent "質問が多い問い合わせへの応答が、UDP の上限に収まることを確かめる"
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  let mut qs = List.new();
+  let mut i = 0;
+  while i < 30 {
+    let mut label = "q".as_bytes();
+    label.push(48 + i / 10);
+    label.push(48 + i % 10);
+    label.extend(&"xxxxxxxxxxxxxxxxxxxxxxxxxxxx.example.org".as_bytes());
+    qs.push(new_question(name(&label.to_string_utf8().unwrap_or("")), 1, 1));
+    i = i + 1;
+  }
+  let m = new_message(new_header(4321, 256), qs, List.new(), List.new(), List.new(), None);
+  let wire = encode_message(&m, false).unwrap_or(Bytes.new());
+  if wire.byte_len() <= 1000 {
+    return 1;
+  }
+  return match udp_ask(port, &wire, 2000) {
+    Some(r) => match is_summary(&summarize(&r), 4321, 1, false, true, 0, 0, 0) && r.byte_len() <= 512 {
+      true => 0,
+      false => 2,
+    },
+    None => 3,
+  };
+}
+
+fn udp_many_run() -> Int
+  intent "質問が多い UDP の問い合わせの試験"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  return task.scope(|s| {
+    match server_store() {
+      Ok(store) => {
+        let cfg = test_config();
+        let srv = server_new(&cfg, store);
+        match bind_udp(&cfg) {
+          Ok(sock) => {
+            let port = sock.local_port();
+            let mut owned = sock;
+            let h = s.spawn(move || udp_loop(&mut owned, &srv, 1));
+            let r = udp_many_client(port);
+            let handled = h.join();
+            if r != 0 {
+              return 1900 + r;
+            }
+            if handled != 1 {
+              return 1990;
+            }
+            return 0;
+          }
+          Err(e) => {
+            return 998;
+          }
+        }
+      }
+      Err(e) => {
+        return 999;
+      }
+    }
+  });
+}
+
+pub fn run() -> Int
+  intent "サーバーの統合試験を実行し、0 か最初に落ちた番号を返す"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  let a = udp_table_run();
+  if a != 0 {
+    return a;
+  }
+  let b = tcp_table_run();
+  if b != 0 {
+    return b;
+  }
+  let c = udp_bad_run();
+  if c != 0 {
+    return c;
+  }
+  let d = udp_max_run();
+  if d != 0 {
+    return d;
+  }
+  let e = tc_run();
+  if e != 0 {
+    return e;
+  }
+  let f = tcp_bad_run();
+  if f != 0 {
+    return f;
+  }
+  let g = acl_run();
+  if g != 0 {
+    return g;
+  }
+  let h = rrl_run();
+  if h != 0 {
+    return h;
+  }
+  let i = serve_with_run();
+  if i != 0 {
+    return i;
+  }
+  let j = config_run();
+  if j != 0 {
+    return j;
+  }
+  return udp_many_run();
+}

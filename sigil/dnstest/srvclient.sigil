@@ -1,0 +1,177 @@
+// サーバーの統合試験で使うクライアント（ループバックの UDP・TCP）と、応答の読み取り（ADR 0073 決定 7 第 3 段）。
+
+module dnstest.srvclient
+  targets server
+  trust none
+
+use dns.decode.decode_message;
+use dns.encode.encode_message;
+use dns.types.new_edns;
+use dns.types.new_header;
+use dns.types.new_message;
+use dns.types.new_question;
+use dnstest.support.name;
+
+// 問い合わせのバイト列（RD 付き、質問 1 つ）。edns_size が 0 以上なら、その大きさを名乗る EDNS0 を付ける。
+pub fn query_bytes(id: Int, qname: &String, qtype: Int, edns_size: Int) -> Bytes
+  intent "問い合わせのバイト列を作る"
+  requires 0 <= id && id <= 65535
+  ensures none
+  effects none
+{
+  let mut qs = List.new();
+  qs.push(new_question(name(&qname), qtype, 1));
+  let edns = match edns_size >= 0 {
+    true => Some(new_edns(edns_size, 0, 0, 0, Bytes.new())),
+    false => None,
+  };
+  let m = new_message(new_header(id, 256), qs, List.new(), List.new(), List.new(), edns);
+  return encode_message(&m, false).unwrap_or(Bytes.new());
+}
+
+// 応答の要約: （ID、rcode、AA、TC、回答の数、権威の数、追加の数）。復号できなければ ID -1。
+pub struct Summary {
+  id: Int,
+  rcode: Int,
+  aa: Bool,
+  tc: Bool,
+  an: Int,
+  ns: Int,
+  ar: Int,
+}
+
+pub fn summarize(resp: &Bytes) -> Summary
+  intent "応答のバイト列を復号して、要約を返す。復号できなければ id が -1"
+  requires none
+  ensures none
+  effects none
+{
+  return match decode_message(&resp) {
+    Ok(m) => Summary { id: m.header.id, rcode: m.header.flags % 16, aa: m.header.flags / 1024 % 2 == 1, tc: m.header.flags / 512 % 2 == 1, an: m.answers.len(), ns: m.authority.len(), ar: m.additional.len() },
+    Err(e) => Summary { id: 0 - 1, rcode: 0, aa: false, tc: false, an: 0, ns: 0, ar: 0 },
+  };
+}
+
+// 期待する要約か。
+pub fn is_summary(s: &Summary, id: Int, rcode: Int, aa: Bool, tc: Bool, an: Int, ns: Int, ar: Int) -> Bool
+  intent "要約が期待と一致するか"
+  requires none
+  ensures none
+  effects none
+{
+  return s.id == id && s.rcode == rcode && s.aa == aa && s.tc == tc && s.an == an && s.ns == ns && s.ar == ar;
+}
+
+// UDP で 1 つ問い合わせて、応答を待つ（wait_ms ミリ秒まで）。応答がなければ None。
+pub fn udp_ask(port: Int, query: &Bytes, wait_ms: Int) -> Option<Bytes>
+  intent "UDP で問い合わせて応答を待つ"
+  requires 1 <= wait_ms
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  match net.udp_open() {
+    Ok(c) => {
+      let mut cl = c;
+      match cl.send_to(&query, &"127.0.0.1", port) {
+        Ok(u) => {}
+        Err(e) => {
+          return None;
+        }
+      }
+      let got = task.timeout(wait_ms, || cl.recv_from(65507));
+      return match got {
+        Some(r) => match r {
+          Ok((d, h, p)) => Some(d),
+          Err(e) => None,
+        },
+        None => None,
+      };
+    }
+    Err(e) => {
+      return None;
+    }
+  }
+}
+
+// TCP の長さ前置き（2 バイト）つきにする。
+pub fn framed(msg: &Bytes) -> Bytes
+  intent "メッセージに 2 バイトの長さ前置きを付ける"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  b.push_u16_be(msg.byte_len());
+  b.extend(&msg);
+  return b;
+}
+
+// 接続から、長さ前置きつきのメッセージを 1 つ読む（wait_ms ミリ秒まで）。閉じられた・時間切れ・失敗なら None。
+pub fn read_message(c: &mut TcpClient, wait_ms: Int) -> Option<Bytes>
+  intent "TCP の接続から長さ前置きつきのメッセージを 1 つ読む"
+  requires 1 <= wait_ms
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  let prefix = read_n(&mut c, 2, wait_ms);
+  if prefix.byte_len() != 2 {
+    return None;
+  }
+  let len = prefix.get(0).unwrap_or(0) * 256 + prefix.get(1).unwrap_or(0);
+  let body = read_n(&mut c, len, wait_ms);
+  if body.byte_len() != len {
+    return None;
+  }
+  return Some(body);
+}
+
+// ちょうど n バイトを読む。閉じられたり時間切れになったら、そこまでに読めたバイト列を返す。
+pub fn read_n(c: &mut TcpClient, n: Int, wait_ms: Int) -> Bytes
+  intent "TCP の接続から n バイトを読む（足りなければ、読めた分）"
+  requires 0 <= n && 1 <= wait_ms
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  let mut out = Bytes.new();
+  let mut stop = false;
+  while !stop && out.byte_len() < n {
+    let want = n - out.byte_len();
+    match task.timeout(wait_ms, || c.read(want)) {
+      Some(r) => {
+        match r {
+          Ok(chunk) => {
+            if chunk.byte_len() == 0 {
+              stop = true;
+            } else {
+              out.extend(&chunk);
+            }
+          }
+          Err(e) => {
+            stop = true;
+          }
+        }
+      }
+      None => {
+        stop = true;
+      }
+    }
+  }
+  return out;
+}
+
+// 接続を相手（サーバー）が閉じたか。wait_ms までに EOF（または接続の失敗）になれば true。
+// 時間切れ（まだ開いている）や、データが届いた場合は false。
+pub fn read_eof(c: &mut TcpClient, wait_ms: Int) -> Bool
+  intent "サーバーが接続を閉じたか（EOF になったか）を確かめる"
+  requires 1 <= wait_ms
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  return match task.timeout(wait_ms, || c.read(1)) {
+    Some(r) => match r {
+      Ok(chunk) => chunk.byte_len() == 0,
+      Err(e) => true,
+    },
+    None => false,
+  };
+}

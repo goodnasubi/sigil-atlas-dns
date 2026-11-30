@@ -178,13 +178,13 @@ fn expected(id: Int, flags: Int, qname: &String, qtype: Int, qclass: Int, an: Li
 }
 
 // 応答が期待と（非圧縮の符号化で）一致し、圧縮して復号し直しても変わらないことを確かめる。0 なら通った、1 は不一致、2 は符号化・復号の失敗。
-fn same_inner(s: &Store, q: &Message, want: &Message) -> Result<Int, WireError>
+fn same_inner(s: &Store, q: &Message, want: &Message, internal_ok: Bool) -> Result<Int, WireError>
   intent "応答と期待を、符号化したバイト列で比べる"
   requires none
   ensures none
   effects none
 {
-  let got = respond(&s, &q);
+  let got = respond(&s, &q, internal_ok);
   let a = encode_message(&got, false)?;
   let b = encode_message(&want, false)?;
   if a != b {
@@ -199,19 +199,28 @@ fn same_inner(s: &Store, q: &Message, want: &Message) -> Result<Int, WireError>
 }
 
 // 試験 1 件。id は失敗したときに返す番号。
-fn judge(id: Int, s: &Store, q: Message, want: Message) -> Int
+fn judge_with(id: Int, s: &Store, q: Message, want: Message, internal_ok: Bool) -> Int
   intent "問い合わせに対する応答が期待どおりかを確かめる。0 なら通った、そうでなければ id"
   requires none
   ensures none
   effects none
 {
-  return match same_inner(&s, &q, &want) {
+  return match same_inner(&s, &q, &want, internal_ok) {
     Ok(k) => match k {
       0 => 0,
       _ => id,
     },
     Err(e) => id,
   };
+}
+
+fn judge(id: Int, s: &Store, q: Message, want: Message) -> Int
+  intent "問い合わせに対する応答が期待どおりかを確かめる（接続元は内部ゾーンの許可リスト内）"
+  requires none
+  ensures none
+  effects none
+{
+  return judge_with(id, &s, q, want, true);
 }
 
 // 通常の問い合わせ（RD 付き）への、通常の応答。rcode と AA は引数。
@@ -228,6 +237,22 @@ fn std_case(id: Int, s: &Store, qname: &String, qtype: Int, rcode: Int, aa: Bool
   let q = query(id, 256, &qname, qtype, 1, None);
   let want = expected(id, 32768 + aa_bit + 256 + rcode, &qname, qtype, 1, an, ns, ar, None);
   return judge(id, &s, q, want);
+}
+
+// 内部ゾーンの許可リスト外（internal_ok が false）からの、RD 付きの通常の問い合わせ。
+fn acl_case(id: Int, s: &Store, qname: &String, qtype: Int, rcode: Int, aa: Bool, an: List<Record>, ns: List<Record>, ar: List<Record>) -> Int
+  intent "許可リスト外からの問い合わせと、その期待応答の 1 件"
+  requires 0 <= rcode && rcode <= 15
+  ensures none
+  effects none
+{
+  let aa_bit = match aa {
+    true => 1024,
+    false => 0,
+  };
+  let q = query(id, 256, &qname, qtype, 1, None);
+  let want = expected(id, 32768 + aa_bit + 256 + rcode, &qname, qtype, 1, an, ns, ar, None);
+  return judge_with(id, &s, q, want, false);
 }
 
 // ゾーン内の基本: AA・CNAME の連鎖・NODATA・NXDOMAIN・空の非終端。
@@ -675,6 +700,32 @@ fn internal_cases(s: &Store) -> Int
   if r != 0 {
     return r;
   }
+  // 許可リスト外からは、存在する内部名でも、存在しない内部名でも、起点でも REFUSED（NXDOMAIN にしない。内部名の存在を漏らさない）。
+  r = acl_case(901, &s, &"sigix.sigil.internal", 1, 5, false, l0(), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  r = acl_case(902, &s, &"nothere.sigil.internal", 1, 5, false, l0(), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  r = acl_case(903, &s, &"sigil.internal", 6, 5, false, l0(), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  r = acl_case(904, &s, &"sigix.sigil.internal", 28, 5, false, l0(), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  // 公開ゾーンは、許可リスト外にも答える。
+  r = acl_case(905, &s, &"web.example.com", 1, 0, true, l1(ra(&"web.example.com", 300, ip4(192, 0, 2, 10))), l0(), l0());
+  if r != 0 {
+    return r;
+  }
+  r = acl_case(906, &s, &"nothere.example.com", 1, 3, true, l0(), l1(neg_example()), l0());
+  if r != 0 {
+    return r;
+  }
   return 0;
 }
 
@@ -688,8 +739,8 @@ fn wire_inner(s: &Store) -> Result<Int, WireError>
   let q = query(900, 256, &"WWW.example.com", 1, 1, Some(new_edns(1232, 0, 0, 0, Bytes.new())));
   let wire = encode_message(&q, true)?;
   let back = decode_message(&wire)?;
-  let a = encode_message(&respond(&s, &q), false)?;
-  let b = encode_message(&respond(&s, &back), false)?;
+  let a = encode_message(&respond(&s, &q, true), false)?;
+  let b = encode_message(&respond(&s, &back, true), false)?;
   if a != b {
     return Ok(1);
   }

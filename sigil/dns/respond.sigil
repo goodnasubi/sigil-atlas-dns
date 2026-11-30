@@ -21,6 +21,7 @@ use dns.zone.Node;
 use dns.zone.Store;
 use dns.zone.Zone;
 use dns.zone.find_node;
+use dns.zone.is_internal;
 use dns.zone.is_under;
 use dns.zone.lower;
 use dns.zone.parent;
@@ -398,10 +399,10 @@ fn find_zone(s: &Store, name: &Bytes) -> Int
 // 復号済みの問い合わせに答える。
 //   応答の QR 付きの問い合わせ・質問が 1 つでない・種別 OPT の質問は FORMERR（1）。
 //   OPCODE が QUERY 以外・種別 MAILA・MAILB・ANY は NOTIMP（4）。ANY はゾーンを引く前に答える。
-//   クラスが IN 以外・ゾーン転送（AXFR・IXFR）・ゾーンの外は REFUSED（5）。
+//   クラスが IN 以外・ゾーン転送（AXFR・IXFR）・ゾーンの外は REFUSED（5）。内部ゾーンへの問い合わせも、internal_ok でなければ REFUSED（名前が存在するかによらない）。
 //   問い合わせの EDNS の版が 0 以外なら、BADVERS（拡張 rcode 1・rcode 0）。
-pub fn respond(s: &Store, q: &Message) -> Message
-  intent "問い合わせに権威として答える"
+pub fn respond(s: &Store, q: &Message, internal_ok: Bool) -> Message
+  intent "問い合わせに権威として答える。内部ゾーンは、internal_ok（接続元が許可リストに入る）のときだけ答える"
   requires none
   ensures none
   effects none
@@ -452,6 +453,10 @@ pub fn respond(s: &Store, q: &Message) -> Message
   let mut outcome = 5;
   match s.zones.get(zi) {
     Some(z) => {
+      // 内部ゾーンは、許可リスト外には名前の有無によらず REFUSED（内部名の存在を漏らさない。決定 4）。
+      if is_internal(&z.kind) && !internal_ok {
+        return bare(&q, 5, false);
+      }
       outcome = lookup(&z, &qname, qtype, &mut answers, &mut authority, &mut additional);
     }
     None => {}

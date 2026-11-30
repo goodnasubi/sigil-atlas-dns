@@ -1,0 +1,536 @@
+// サーバーの上限と負荷の統合試験（ループバック。ADR 0073 決定 6・決定 7 第 3 段の完了条件）。
+// TCP の同時接続 256 の境界（256 は受理、257 は拒否して閉じる）、TCP が上限でも UDP に答えられること、
+// 1,000 件の問い合わせと 300 件の接続を送った後に、通常の問い合わせが 2 秒以内に正しく答えられること。
+// `run` は 0 か、最初に落ちた番号を返す。
+
+module dnstest.srvlimits
+  targets server
+  trust none
+
+use dns.server.bind_tcp;
+use dns.server.bind_udp;
+use dns.server.server_new;
+use dns.server.tcp_loop;
+use dns.server.udp_loop;
+use dnstest.srvclient.framed;
+use dnstest.srvclient.is_summary;
+use dnstest.srvclient.query_bytes;
+use dnstest.srvclient.read_eof;
+use dnstest.srvclient.read_message;
+use dnstest.srvclient.summarize;
+use dnstest.srvclient.udp_ask;
+use dnstest.srvdata.server_store;
+use dnstest.srvdata.test_config;
+
+fn now_ms() -> Int
+  intent "単調時計のミリ秒"
+  requires none
+  ensures none
+  effects clock
+{
+  return clock.monotonic_nanos().unwrap_or(0) / 1000000;
+}
+
+// 接続して 1 つ問い合わせ、応答が返れば 1、閉じられて返らなければ 0 を ack に送る。そのあと release を待ち、接続を持ち続けてから閉じる。
+fn hold_client(port: Int, ack: &Sender<Int>, release: &Receiver<Int>) -> Int
+  intent "接続を持ち続ける客。応答の有無を報告し、解放の合図まで接続を保つ"
+  requires none
+  ensures none
+  effects clock, net.client, task
+{
+  match net.connect(&"127.0.0.1", port) {
+    Ok(c0) => {
+      let mut c = c0;
+      let q = query_bytes(1, &"web.example.com", 1, 0 - 1);
+      let mut got = 0;
+      match c.write_all(&framed(&q)) {
+        Ok(u) => {
+          match read_message(&mut c, 5000) {
+            Some(r) => {
+              if is_summary(&summarize(&r), 1, 0, true, false, 1, 0, 0) {
+                got = 1;
+              }
+            }
+            None => {}
+          }
+        }
+        Err(e) => {}
+      }
+      ack.send(got);
+      release.recv();
+      return got;
+    }
+    Err(e) => {
+      ack.send(0 - 1);
+      release.recv();
+      return 0 - 1;
+    }
+  }
+}
+
+// n 個のタスクが接続を持つ。n 個の ack を集めて、応答が返った数を返す。
+fn start_holders(s: &Scope, port: Int, n: Int, ack_tx: &Sender<Int>, releases: &mut List<Sender<Int>>) -> Int
+  intent "n 個の客を起こす（解放の合図の送り口は releases に足す）"
+  requires 0 <= n
+  ensures none
+  effects clock, net.client, task
+{
+  let mut i = 0;
+  while i < n {
+    let (rel_tx, rel_rx) = task.channel();
+    releases.push(rel_tx);
+    let ack = ack_tx.clone();
+    let h = s.spawn(move || hold_client(port, &ack, &rel_rx));
+    i = i + 1;
+  }
+  return n;
+}
+
+fn collect_acks(rx: &Receiver<Int>, n: Int) -> (Int, Int)
+  intent "n 個の ack を受け取り、（応答が返った数、閉じられた数）を返す"
+  requires 0 <= n
+  ensures none
+  effects task.share, task.suspend
+{
+  let mut replied = 0;
+  let mut refused = 0;
+  let mut i = 0;
+  while i < n {
+    let a = rx.recv();
+    if a == 1 {
+      replied = replied + 1;
+    } else {
+      refused = refused + 1;
+    }
+    i = i + 1;
+  }
+  return (replied, refused);
+}
+
+fn release_all(releases: &List<Sender<Int>>) -> Int
+  intent "すべての客に解放の合図を送る"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  let mut i = 0;
+  while i < releases.len() {
+    match releases.get(i) {
+      Some(tx) => {
+        tx.send(1);
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return releases.len();
+}
+
+// UDP の問い合わせ 1 つ。応答が期待どおりなら 0。
+fn udp_probe(port: Int, id: Int, wait_ms: Int) -> Int
+  intent "UDP で web.example.com の A を問い合わせ、期待どおりの応答かを確かめる。0 なら通った、そうでなければ id"
+  requires 1 <= wait_ms
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  let q = query_bytes(id, &"web.example.com", 1, 0 - 1);
+  return match udp_ask(port, &q, wait_ms) {
+    Some(r) => match is_summary(&summarize(&r), id, 0, true, false, 1, 0, 0) {
+      true => 0,
+      false => id,
+    },
+    None => id,
+  };
+}
+
+// 257 番目の接続: 受け付けられるが、すぐ閉じられる（応答なしで EOF）。
+fn refused_client(port: Int) -> Int
+  intent "上限を超えた接続が、応答なしで閉じられることを確かめる"
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  match net.connect(&"127.0.0.1", port) {
+    Ok(c0) => {
+      let mut c = c0;
+      let q = query_bytes(2, &"web.example.com", 1, 0 - 1);
+      match c.write_all(&framed(&q)) {
+        Ok(u) => {}
+        Err(e) => {}
+      }
+      if !read_eof(&mut c, 3000) {
+        return 1;
+      }
+      return 0;
+    }
+    Err(e) => {
+      return 2;
+    }
+  }
+}
+
+// 同時接続の上限 256: 256 の接続は受理され応答が返り、257 番目の接続は受け付けたあとすぐ閉じられる（応答なし）。
+// TCP が上限に達していても、UDP の問い合わせには答える。
+fn cap_run_inner(n: Int) -> Int
+  intent "TCP の同時接続の上限（n・n + 1）の試験"
+  requires 1 <= n && n <= 256
+  ensures none
+  effects clock, net, task
+{
+  return task.scope(|s| {
+    match server_store() {
+      Ok(store) => {
+        let mut cfg = test_config();
+        cfg.tcp_max_conns = n;
+        // 客はすべて同じ接続元（127.0.0.1）なので、RRL が効かないように上限を高くする。
+        cfg.rrl_limit = 1000000;
+        let srv = server_new(&cfg, store);
+        let srv2 = srv.clone();
+        match bind_udp(&cfg) {
+          Ok(sock) => {
+            match bind_tcp(&cfg) {
+              Ok(l) => {
+                let udp_port = sock.local_port();
+                let tcp_port = l.local_port();
+                let mut owned = sock;
+                let hu = s.spawn(move || udp_loop(&mut owned, &srv, 1));
+                let ht = s.spawn(move || tcp_loop(&l, &srv2, n + 1));
+                let (ack_tx, ack_rx) = task.channel();
+                let mut releases = List.new();
+                start_holders(&s, tcp_port, n, &ack_tx, &mut releases);
+                let (replied, refused) = collect_acks(&ack_rx, n);
+                let mut code = 0;
+                if replied != n || refused != 0 {
+                  code = 1;
+                }
+                // TCP が上限（256）に達していても、UDP には答える。
+                if code == 0 && udp_probe(udp_port, 3, 2000) != 0 {
+                  code = 2;
+                }
+                // 257 番目は拒否されて閉じられる。
+                if code == 0 && refused_client(tcp_port) != 0 {
+                  code = 3;
+                }
+                release_all(&releases);
+                let a = hu.join();
+                let b = ht.join();
+                if code != 0 {
+                  return 1000 + code;
+                }
+                if a != 1 || b != n + 1 {
+                  return 1100 + a * 10;
+                }
+                return 0;
+              }
+              Err(e) => {
+                return 997;
+              }
+            }
+          }
+          Err(e) => {
+            return 998;
+          }
+        }
+      }
+      Err(e) => {
+        return 999;
+      }
+    }
+  });
+}
+
+// cap_run を、時間の上限つきで実行する。上限を超えたら、サーバーや客が止まっているので、取り消して 9000 台の番号を返す。
+pub fn cap_run(n: Int) -> Int
+  intent "統合試験を時間の上限（40000 ミリ秒）つきで実行する"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  return match task.timeout(40000, || cap_run_inner(n)) {
+    Some(r) => r,
+    None => 9000,
+  };
+}
+
+// UDP の問い合わせを n 件、10 件ずつまとめて送り、その 10 件の応答を受け取ってから次の 10 件を送る（サーバーの受信の待ち行列があふれて落とさないように、速さを合わせる）。
+// 応答が返った数を返す。
+fn flood_client(port: Int, n: Int) -> Int
+  intent "UDP の問い合わせを n 件、10 件ずつの束で送り、応答を数える"
+  requires 0 <= n
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  match net.udp_open() {
+    Ok(c0) => {
+      let mut cl = c0;
+      let mut replied = 0;
+      let mut sent_total = 0;
+      while sent_total < n {
+        let mut batch = 0;
+        while batch < 10 && sent_total < n {
+          let q = query_bytes(100 + sent_total % 1000, &"web.example.com", 1, 0 - 1);
+          match cl.send_to(&q, &"127.0.0.1", port) {
+            Ok(u) => {}
+            Err(e) => {}
+          }
+          batch = batch + 1;
+          sent_total = sent_total + 1;
+        }
+        let mut got = 0;
+        while got < batch {
+          match task.timeout(3000, || cl.recv_from(65507)) {
+            Some(r) => {
+              match r {
+                Ok((d, h, p)) => {
+                  replied = replied + 1;
+                }
+                Err(e) => {}
+              }
+            }
+            None => {}
+          }
+          got = got + 1;
+        }
+      }
+      return replied;
+    }
+    Err(e) => {
+      return 0 - 1;
+    }
+  }
+}
+
+// 負荷: 1,000 件の UDP の問い合わせと 300 件の TCP の接続（256 は受理されて持たれ続け、44 は上限で拒否される）を短時間に送ったあと、
+// 通常の問い合わせが 2 秒以内に正しく答えられる。TCP が上限に達している間も、UDP の問い合わせには答える。
+// 客はすべて同じ接続元（127.0.0.1）なので、RRL が効かないように上限を高くしている。
+fn load_run_inner() -> Int
+  intent "負荷の統合試験（1,000 件の問い合わせと 300 件の接続）"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  return task.scope(|s| {
+    match server_store() {
+      Ok(store) => {
+        let mut cfg = test_config();
+        cfg.rrl_limit = 1000000;
+        let srv = server_new(&cfg, store);
+        let srv2 = srv.clone();
+        match bind_udp(&cfg) {
+          Ok(sock) => {
+            match bind_tcp(&cfg) {
+              Ok(l) => {
+                let udp_port = sock.local_port();
+                let tcp_port = l.local_port();
+                let mut owned = sock;
+                // UDP: 洪水 1,000 件 + TCP が上限のときの確認 1 件 + 洪水のあとの確認 1 件。
+                let hu = s.spawn(move || udp_loop(&mut owned, &srv, 1002));
+                let ht = s.spawn(move || tcp_loop(&l, &srv2, 300));
+                let hf = s.spawn(move || flood_client(udp_port, 1000));
+                let (ack_tx, ack_rx) = task.channel();
+                let mut releases = List.new();
+                start_holders(&s, tcp_port, 300, &ack_tx, &mut releases);
+                let (replied, refused) = collect_acks(&ack_rx, 300);
+                let mut code = 0;
+                if replied != 256 || refused != 44 {
+                  code = 1;
+                }
+                // TCP が上限（256）に達している間も、UDP に答える。
+                if code == 0 && udp_probe(udp_port, 11, 2000) != 0 {
+                  code = 2;
+                }
+                let answered = hf.join();
+                if code == 0 && answered != 1000 {
+                  code = 3;
+                }
+                // 洪水のあとの通常の問い合わせが、2 秒以内に正しく答えられる。
+                let started = now_ms();
+                let r = udp_probe(udp_port, 12, 2000);
+                let took = now_ms() - started;
+                if code == 0 && (r != 0 || took > 2000) {
+                  code = 4;
+                }
+                release_all(&releases);
+                let a = hu.join();
+                let b = ht.join();
+                if code != 0 {
+                  return 1200 + code;
+                }
+                if a != 1002 || b != 300 {
+                  return 1300 + a;
+                }
+                return 0;
+              }
+              Err(e) => {
+                return 997;
+              }
+            }
+          }
+          Err(e) => {
+            return 998;
+          }
+        }
+      }
+      Err(e) => {
+        return 999;
+      }
+    }
+  });
+}
+
+// load_run を、時間の上限つきで実行する。上限を超えたら、サーバーや客が止まっているので、取り消して 9000 台の番号を返す。
+pub fn load_run() -> Int
+  intent "統合試験を時間の上限（40000 ミリ秒）つきで実行する"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  return match task.timeout(40000, || load_run_inner()) {
+    Some(r) => r,
+    None => 9000,
+  };
+}
+
+// 応答を読まない客: 60,000 バイトの応答になる問い合わせを 400 個まとめて送り（パイプライン）、あとは読まない。
+// サーバーの応答の書き込みは、送信の待ち行列と客の受信の待ち行列が埋まると止まる。書き込みにも期限（アイドル期限）があるので、
+// その接続は閉じられ、枠（同時接続は 1 に設定）が返って、次の接続の問い合わせに答えられる。
+fn slow_reader_client(port: Int) -> Int
+  intent "応答を読まない接続が、期限で閉じられて枠を返すことを確かめる"
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  match net.connect(&"127.0.0.1", port) {
+    Ok(a0) => {
+      let mut a = a0;
+      let mut wire = Bytes.new();
+      let mut i = 0;
+      while i < 400 {
+        wire.extend(&framed(&query_bytes(500 + i, &"huge.example.com", 16, 0 - 1)));
+        i = i + 1;
+      }
+      match a.write_all(&wire) {
+        Ok(u) => {}
+        Err(e) => {
+          return 1;
+        }
+      }
+      // 読まずに待つ（アイドル期限 300 ミリ秒より長く）。
+      task.sleep(3000);
+      // 枠が返っていれば、次の接続が受理されて答えられる（枠が 1 つなので、返っていなければ拒否される）。
+      match net.connect(&"127.0.0.1", port) {
+        Ok(b0) => {
+          let mut b = b0;
+          let q = query_bytes(2, &"web.example.com", 1, 0 - 1);
+          match b.write_all(&framed(&q)) {
+            Ok(u) => {}
+            Err(e) => {
+              return 2;
+            }
+          }
+          return match read_message(&mut b, 3000) {
+            Some(r) => match is_summary(&summarize(&r), 2, 0, true, false, 1, 0, 0) {
+              true => 0,
+              false => 3,
+            },
+            None => 4,
+          };
+        }
+        Err(e) => {
+          return 5;
+        }
+      }
+    }
+    Err(e) => {
+      return 6;
+    }
+  }
+}
+
+fn slow_reader_run() -> Int
+  intent "応答を読まない接続の試験"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  return task.scope(|s| {
+    match server_store() {
+      Ok(store) => {
+        let mut cfg = test_config();
+        cfg.tcp_max_conns = 1;
+        cfg.tcp_idle_ms = 300;
+        cfg.rrl_limit = 1000000;
+        let srv = server_new(&cfg, store);
+        match bind_tcp(&cfg) {
+          Ok(l) => {
+            let port = l.local_port();
+            let h = s.spawn(move || tcp_loop(&l, &srv, 2));
+            let r = slow_reader_client(port);
+            let accepted = h.join();
+            if r != 0 {
+              return 1400 + r;
+            }
+            if accepted != 2 {
+              return 1500 + accepted;
+            }
+            return 0;
+          }
+          Err(e) => {
+            return 998;
+          }
+        }
+      }
+      Err(e) => {
+        return 999;
+      }
+    }
+  });
+}
+
+// slow_reader_run を、時間の上限つきで実行する。
+pub fn slow_reader_case() -> Int
+  intent "応答を読まない接続の試験を時間の上限つきで実行する"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  return match task.timeout(30000, || slow_reader_run()) {
+    Some(r) => r,
+    None => 9000,
+  };
+}
+
+pub fn cap_run_256() -> Int
+  intent "同時接続の上限（256・257）の試験"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  return cap_run(256);
+}
+
+pub fn cap_run_16() -> Int
+  intent "同時接続の上限（16・17）の試験"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  return cap_run(16);
+}
+
+pub fn run() -> Int
+  intent "上限と負荷の統合試験を実行し、0 か最初に落ちた番号を返す"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  let a = cap_run(256);
+  if a != 0 {
+    return a;
+  }
+  let b = load_run();
+  if b != 0 {
+    return b;
+  }
+  return slow_reader_case();
+}

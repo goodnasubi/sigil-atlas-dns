@@ -1,0 +1,205 @@
+// 応答のレート制限（RRL。ADR 0073 決定 6・決定 7 第 3 段）。
+// 1 接続元あたり、固定の窓（既定 1 秒）で既定 20 応答まで。超えた応答は破棄する（UDP と TCP の両方に適用する）。
+// 窓は接続元ごとに、その接続元の最初の応答（または前の窓の終わり）から数える固定の窓で、20 は受理、21 以降は破棄、窓の長さが過ぎたら次の窓で数え直す。
+// 接続元の状態表は、最大 cap 件（既定 10,000 件）。超えたら、最も古く作られたものを追い出して使い回す。
+// 時刻（単調時計のナノ秒）は引数で受け取る。時間に依存する判定は、注入した時刻で決定的に試験できる。
+
+module dns.rrl
+  targets server
+  trust none
+
+pub struct Entry {
+  key: Bytes,
+  start: Int,
+  count: Int,
+}
+
+pub struct Rrl {
+  limit: Int,
+  window_ns: Int,
+  cap: Int,
+  entries: List<Entry>,
+  buckets: List<List<Int>>,
+  head: Int,
+  evictions: Int,
+}
+
+// 既定: 1 秒の窓・毎窓 20 応答・状態表 10,000 件。
+pub fn rrl_default() -> Rrl
+  intent "既定の設定の RRL の状態を作る"
+  requires none
+  ensures none
+  effects none
+{
+  return rrl_new(20, 1000000000, 10000);
+}
+
+pub fn rrl_new(limit: Int, window_ns: Int, cap: Int) -> Rrl
+  intent "RRL の状態を作る。limit は 1 窓あたりの応答数、window_ns は窓の長さ（ナノ秒）、cap は状態表の上限"
+  requires 1 <= limit && 1 <= window_ns && 1 <= cap
+  ensures none
+  effects none
+{
+  let mut buckets = List.new();
+  let mut i = 0;
+  while i < 1024 {
+    buckets.push(List.new());
+    i = i + 1;
+  }
+  return Rrl { limit: limit, window_ns: window_ns, cap: cap, entries: List.new(), buckets: buckets, head: 0, evictions: 0 };
+}
+
+fn key_hash(b: &Bytes) -> Int
+  intent "接続元のキーのハッシュ（31 ビット）を返す"
+  requires none
+  ensures 0 <= result && result < 2147483648
+  effects none
+{
+  let mut h = 5381;
+  let mut i = 0;
+  while i < b.byte_len() {
+    h = (h * 33 + b.get(i).unwrap_or(0)) % 2147483648;
+    i = i + 1;
+  }
+  return h;
+}
+
+// 桶の中の接続元の番号。なければ -1。
+fn find(r: &Rrl, key: &Bytes) -> Int
+  intent "接続元の状態の番号を返す。なければ -1"
+  requires none
+  ensures none
+  effects none
+{
+  let mut found = 0 - 1;
+  match r.buckets.get(key_hash(&key) % 1024) {
+    Some(bucket) => {
+      let mut k = 0;
+      while found < 0 && k < bucket.len() {
+        let mut idx = 0 - 1;
+        match bucket.get(k) {
+          Some(v) => {
+            idx = v;
+          }
+          None => {}
+        }
+        match r.entries.get(idx) {
+          Some(e) => {
+            if e.key == key {
+              found = idx;
+            }
+          }
+          None => {}
+        }
+        k = k + 1;
+      }
+    }
+    None => {}
+  }
+  return found;
+}
+
+fn bucket_add(r: &mut Rrl, key: &Bytes, idx: Int)
+  intent "桶に状態の番号を足す"
+  requires 0 <= idx
+  ensures none
+  effects none
+{
+  match r.buckets.get_mut(key_hash(&key) % 1024) {
+    Some(b) => {
+      b.push(idx);
+    }
+    None => {}
+  }
+}
+
+fn bucket_remove(r: &mut Rrl, key: &Bytes, idx: Int)
+  intent "桶から状態の番号を除く"
+  requires 0 <= idx
+  ensures none
+  effects none
+{
+  match r.buckets.get_mut(key_hash(&key) % 1024) {
+    Some(b) => {
+      let mut kept = List.new();
+      let mut k = 0;
+      while k < b.len() {
+        match b.get(k) {
+          Some(v) => {
+            if v != idx {
+              kept.push(v);
+            }
+          }
+          None => {}
+        }
+        k = k + 1;
+      }
+      b = kept;
+    }
+    None => {}
+  }
+}
+
+// 接続元 key の応答を 1 つ数え、出してよければ true、上限を超えたら false（破棄する）。now は単調時計のナノ秒。
+pub fn rrl_allow(r: &mut Rrl, key: &String, now: Int) -> Bool
+  intent "接続元の応答を数え、毎窓の上限を超えたら false を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let kb = key.as_bytes();
+  let mut idx = find(&r, &kb);
+  if idx < 0 {
+    if r.entries.len() < r.cap {
+      idx = r.entries.len();
+      r.entries.push(Entry { key: kb.clone(), start: now, count: 0 });
+      bucket_add(&mut r, &kb, idx);
+    } else {
+      // 状態表が満杯: 最も古く作られたもの（head）を追い出して使い回す。
+      idx = r.head;
+      let mut old_key = Bytes.new();
+      match r.entries.get(idx) {
+        Some(e) => {
+          old_key = e.key.clone();
+        }
+        None => {}
+      }
+      bucket_remove(&mut r, &old_key, idx);
+      match r.entries.get_mut(idx) {
+        Some(e) => {
+          e.key = kb.clone();
+          e.start = now;
+          e.count = 0;
+        }
+        None => {}
+      }
+      bucket_add(&mut r, &kb, idx);
+      r.head = (r.head + 1) % r.cap;
+      r.evictions = r.evictions + 1;
+    }
+  }
+  let window = r.window_ns;
+  let limit = r.limit;
+  let mut allowed = false;
+  match r.entries.get_mut(idx) {
+    Some(e) => {
+      if now - e.start >= window || now < e.start {
+        e.start = now;
+        e.count = 0;
+      }
+      e.count = e.count + 1;
+      allowed = e.count <= limit;
+    }
+    None => {}
+  }
+  return allowed;
+}
+
+pub fn rrl_size(r: &Rrl) -> Int
+  intent "状態表の件数"
+  requires none
+  ensures 0 <= result
+  effects none
+{
+  return r.entries.len();
+}
