@@ -490,6 +490,27 @@ fn integrity_cases() -> Int
   if r != 0 {
     return r;
   }
+  // RDATA 内の名前も大文字小文字を区別せずに比べる（重複として 1 つにまとめる）。TXT などの名前でないバイト列は区別する。
+  r = ok_case(223, &"a CNAME Target.example.org.\na CNAME target.example.org.", 1);
+  if r != 0 {
+    return r;
+  }
+  r = ok_case(224, &"@ SOA NS.x. H.x. 1 2 3 4 5\n@ SOA ns.X. h.X. 1 2 3 4 5", 1);
+  if r != 0 {
+    return r;
+  }
+  r = ok_case(225, &"@ NS A.x.\n@ NS a.X.", 1);
+  if r != 0 {
+    return r;
+  }
+  r = ok_case(226, &"a TXT \"A\"\na TXT \"a\"", 2);
+  if r != 0 {
+    return r;
+  }
+  r = ok_case(227, &"a MX 5 M.x.\na MX 5 m.X.", 1);
+  if r != 0 {
+    return r;
+  }
   // 名前の長さ: ラベル 63 バイトは通り、64 バイトは拒否（7）。名前 255 バイト（ワイヤー形式）は通り、256 バイトは拒否（6）。
   r = ok_case(214, &named(63, 0, 0, 0), 1);
   if r != 0 {
@@ -973,6 +994,61 @@ pub fn kind_case() -> Int
   };
 }
 
+// 符号化した RDATA は 65,535 バイト（16 ビットの RDLENGTH）まで。TXT は（1 + 長さ）の合計、CAA は 2 + タグ + 値。
+fn rdata_size_inner() -> Result<Int, ZoneError>
+  intent "RDATA の大きさの上限を確かめる"
+  requires none
+  ensures none
+  effects none
+{
+  let mut z = zone_new(org(), ZoneKind.Public, None)?;
+  // 255 バイトの文字列 255 個（65,280 バイト）に、254 バイトの文字列を足すと 65,535 バイト。255 バイトを足すと 65,536 バイト。
+  let mut strings = List.new();
+  let mut i = 0;
+  while i < 255 {
+    strings.push(rep(120, 255));
+    i = i + 1;
+  }
+  let mut at_limit = strings.clone();
+  at_limit.push(rep(120, 254));
+  let mut over = strings;
+  over.push(rep(120, 255));
+  zone_add(&mut z, &dn(&"a.example.org"), 60, RData.Txt(at_limit))?;
+  let over_code = match zone_add(&mut z, &dn(&"b.example.org"), 60, RData.Txt(over)) {
+    Ok(k) => 0,
+    Err(e) => zone_error_code(&e),
+  };
+  if over_code != 9 {
+    return Ok(1);
+  }
+  // CAA: タグ 1 バイトなら、値は 65,532 バイトまで（1 + 1 + 1 + 値 = 65,535）。
+  zone_add(&mut z, &dn(&"c.example.org"), 60, RData.Caa(0, "a".as_bytes(), rep(120, 65532)))?;
+  let caa_over = match zone_add(&mut z, &dn(&"d.example.org"), 60, RData.Caa(0, "a".as_bytes(), rep(120, 65533))) {
+    Ok(k) => 0,
+    Err(e) => zone_error_code(&e),
+  };
+  if caa_over != 9 {
+    return Ok(2);
+  }
+  // 上限ちょうどの 2 つは入り、上限＋1 の 2 つは入らなかった。
+  if z.record_count != 2 {
+    return Ok(3);
+  }
+  return Ok(0);
+}
+
+pub fn rdata_size_case() -> Int
+  intent "RDATA の大きさの試験。0 なら通った"
+  requires none
+  ensures none
+  effects none
+{
+  return match rdata_size_inner() {
+    Ok(k) => k,
+    Err(e) => 9,
+  };
+}
+
 pub fn run() -> Int
   intent "ゾーンモデル・ゾーンファイルの試験をすべて実行し、0 か最初に落ちた番号を返す"
   requires none
@@ -998,6 +1074,10 @@ pub fn run() -> Int
   let e = limit_cases();
   if e != 0 {
     return e;
+  }
+  let g = rdata_size_case();
+  if g != 0 {
+    return 350 + g;
   }
   let f = kind_case();
   if f != 0 {

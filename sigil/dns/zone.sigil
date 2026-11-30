@@ -478,6 +478,27 @@ pub fn check_rdata(rd: &RData) -> Result<Int, ZoneError>
   return Ok(0);
 }
 
+// RDATA の比較用に、名前（NS・CNAME・SOA・MX・SRV の名前）を小文字にした複製を返す。TXT・CAA・AAAA など、名前でないバイト列は変えない。
+fn canon(rd: &RData) -> RData
+  intent "名前の欄だけを小文字にした RDATA の複製を返す（重複・衝突の判定用）"
+  requires none
+  ensures none
+  effects none
+{
+  return match rd {
+    RData.A(a) => RData.A(a),
+    RData.Aaaa(a) => RData.Aaaa(a.clone()),
+    RData.Ns(n) => RData.Ns(lower(&n)),
+    RData.Cname(n) => RData.Cname(lower(&n)),
+    RData.Soa(m, r, serial, refresh, retry, expire, minimum) => RData.Soa(lower(&m), lower(&r), serial, refresh, retry, expire, minimum),
+    RData.Mx(pref, n) => RData.Mx(pref, lower(&n)),
+    RData.Txt(strings) => RData.Txt(strings.clone()),
+    RData.Srv(prio, weight, port, n) => RData.Srv(prio, weight, port, lower(&n)),
+    RData.Caa(flags, tag, value) => RData.Caa(flags, tag.clone(), value.clone()),
+    RData.Opaque(t, d) => RData.Opaque(t, d.clone()),
+  };
+}
+
 // 既にある節のレコードと、足すレコードの関係。
 // 戻り値は 0（問題なし）、1（完全に同じレコードが既にある）、2（CNAME の衝突）、3（SOA が既に別の値である）、4（委任の名前の衝突）。
 fn node_relation(n: &Node, rtype: Int, bytes: &Bytes, at_apex: Bool) -> Int
@@ -496,7 +517,7 @@ fn node_relation(n: &Node, rtype: Int, bytes: &Bytes, at_apex: Bool) -> Int
       Some(r) => {
         let t = rdata_type(&r.rdata);
         if t == rtype {
-          let same = match rdata_bytes(&r.rdata) {
+          let same = match rdata_bytes(&canon(&r.rdata)) {
             Ok(rb) => rb == bytes,
             Err(e) => false,
           };
@@ -559,7 +580,11 @@ pub fn zone_add(z: &mut Zone, owner: &Bytes, ttl: Int, rdata: RData) -> Result<I
   if rtype == 6 && !at_apex {
     return Err(ZoneError.BadSoa);
   }
-  let bytes = rdata_bytes(&rdata).map_err(|e| ZoneError.BadValue)?;
+  let bytes = rdata_bytes(&canon(&rdata)).map_err(|e| ZoneError.BadValue)?;
+  // RDLENGTH は 16 ビット。符号化した RDATA が 65,535 バイトを超えるレコードは、応答に載せられないので受けない。
+  if bytes.byte_len() > 65535 {
+    return Err(ZoneError.BadValue);
+  }
   let idx = find_node(&z, &name);
   let mut rel = 0;
   if idx >= 0 {
