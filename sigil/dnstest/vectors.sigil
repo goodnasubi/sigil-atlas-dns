@@ -1,0 +1,615 @@
+// 試験ベクトル。tools/gen_vectors.py が dnspython で生成した（手で編集しない）。
+
+module dnstest.vectors
+  targets server
+  trust none
+
+use dns.types.Message;
+use dns.types.RData;
+use dns.types.Record;
+use dns.types.new_edns;
+use dns.types.new_header;
+use dns.types.new_message;
+use dns.types.new_question;
+use dns.types.new_record;
+use dnstest.support.hex;
+use dnstest.support.name;
+
+fn rec_a_an0() -> Record
+  intent "試験ベクトルのレコード"
+  requires none
+  ensures none
+  effects none
+{
+  return new_record(name(&"www.example.com"), 1, 300, RData.A(3221225985));
+}
+
+pub fn model_a() -> Message
+  intent "試験ベクトルのメッセージ"
+  requires none
+  ensures none
+  effects none
+{
+  let mut qs = List.new();
+  qs.push(new_question(name(&"www.example.com"), 1, 1));
+  let mut an = List.new();
+  an.push(rec_a_an0());
+  let mut ns = List.new();
+  let mut ar = List.new();
+  return new_message(new_header(4660, 33152), qs, an, ns, ar, None);
+}
+
+pub fn u_a() -> Bytes
+  intent "試験ベクトルのワイヤー形式"
+  requires none
+  ensures none
+  effects none
+{
+  return hex(&"12348180000100010000000003777777076578616d706c6503636f6d000001000103777777076578616d706c6503636f6d00000100010000012c0004c0000201");
+}
+
+pub fn c_a() -> Bytes
+  intent "試験ベクトルのワイヤー形式"
+  requires none
+  ensures none
+  effects none
+{
+  return hex(&"12348180000100010000000003777777076578616d706c6503636f6d0000010001c00c000100010000012c0004c0000201");
+}
+
+fn rec_aaaa_an0() -> Record
+  intent "試験ベクトルのレコード"
+  requires none
+  ensures none
+  effects none
+{
+  return new_record(name(&"www.example.com"), 1, 300, RData.Aaaa(hex(&"20010db8000000000000000000000001")));
+}
+
+pub fn model_aaaa() -> Message
+  intent "試験ベクトルのメッセージ"
+  requires none
+  ensures none
+  effects none
+{
+  let mut qs = List.new();
+  qs.push(new_question(name(&"www.example.com"), 28, 1));
+  let mut an = List.new();
+  an.push(rec_aaaa_an0());
+  let mut ns = List.new();
+  let mut ar = List.new();
+  return new_message(new_header(4660, 33152), qs, an, ns, ar, None);
+}
+
+pub fn u_aaaa() -> Bytes
+  intent "試験ベクトルのワイヤー形式"
+  requires none
+  ensures none
+  effects none
+{
+  return hex(&"12348180000100010000000003777777076578616d706c6503636f6d00001c000103777777076578616d706c6503636f6d00001c00010000012c001020010db8000000000000000000000001");
+}
+
+pub fn c_aaaa() -> Bytes
+  intent "試験ベクトルのワイヤー形式"
+  requires none
+  ensures none
+  effects none
+{
+  return hex(&"12348180000100010000000003777777076578616d706c6503636f6d00001c0001c00c001c00010000012c001020010db8000000000000000000000001");
+}
+
+fn rec_ns_an0() -> Record
+  intent "試験ベクトルのレコード"
+  requires none
+  ensures none
+  effects none
+{
+  return new_record(name(&"example.com"), 1, 86400, RData.Ns(name(&"ns1.example.com")));
+}
+
+pub fn model_ns() -> Message
+  intent "試験ベクトルのメッセージ"
+  requires none
+  ensures none
+  effects none
+{
+  let mut qs = List.new();
+  qs.push(new_question(name(&"example.com"), 2, 1));
+  let mut an = List.new();
+  an.push(rec_ns_an0());
+  let mut ns = List.new();
+  let mut ar = List.new();
+  return new_message(new_header(4660, 33152), qs, an, ns, ar, None);
+}
+
+pub fn u_ns() -> Bytes
+  intent "試験ベクトルのワイヤー形式"
+  requires none
+  ensures none
+  effects none
+{
+  return hex(&"123481800001000100000000076578616d706c6503636f6d0000020001076578616d706c6503636f6d0000020001000151800011036e7331076578616d706c6503636f6d00");
+}
+
+pub fn c_ns() -> Bytes
+  intent "試験ベクトルのワイヤー形式"
+  requires none
+  ensures none
+  effects none
+{
+  return hex(&"123481800001000100000000076578616d706c6503636f6d0000020001c00c00020001000151800006036e7331c00c");
+}
+
+fn rec_cname_an0() -> Record
+  intent "試験ベクトルのレコード"
+  requires none
+  ensures none
+  effects none
+{
+  return new_record(name(&"www.example.com"), 1, 60, RData.Cname(name(&"web.example.net")));
+}
+
+pub fn model_cname() -> Message
+  intent "試験ベクトルのメッセージ"
+  requires none
+  ensures none
+  effects none
+{
+  let mut qs = List.new();
+  qs.push(new_question(name(&"www.example.com"), 5, 1));
+  let mut an = List.new();
+  an.push(rec_cname_an0());
+  let mut ns = List.new();
+  let mut ar = List.new();
+  return new_message(new_header(4660, 33152), qs, an, ns, ar, None);
+}
+
+pub fn u_cname() -> Bytes
+  intent "試験ベクトルのワイヤー形式"
+  requires none
+  ensures none
+  effects none
+{
+  return hex(&"12348180000100010000000003777777076578616d706c6503636f6d000005000103777777076578616d706c6503636f6d00000500010000003c001103776562076578616d706c65036e657400");
+}
+
+pub fn c_cname() -> Bytes
+  intent "試験ベクトルのワイヤー形式"
+  requires none
+  ensures none
+  effects none
+{
+  return hex(&"12348180000100010000000003777777076578616d706c6503636f6d0000050001c00c000500010000003c001103776562076578616d706c65036e657400");
+}
+
+fn rec_soa_an0() -> Record
+  intent "試験ベクトルのレコード"
+  requires none
+  ensures none
+  effects none
+{
+  return new_record(name(&"example.com"), 1, 3600, RData.Soa(name(&"ns1.example.com"), name(&"hostmaster.example.com"), 2026120101, 7200, 900, 1209600, 300));
+}
+
+pub fn model_soa() -> Message
+  intent "試験ベクトルのメッセージ"
+  requires none
+  ensures none
+  effects none
+{
+  let mut qs = List.new();
+  qs.push(new_question(name(&"example.com"), 6, 1));
+  let mut an = List.new();
+  an.push(rec_soa_an0());
+  let mut ns = List.new();
+  let mut ar = List.new();
+  return new_message(new_header(4660, 33152), qs, an, ns, ar, None);
+}
+
+pub fn u_soa() -> Bytes
+  intent "試験ベクトルのワイヤー形式"
+  requires none
+  ensures none
+  effects none
+{
+  return hex(&"123481800001000100000000076578616d706c6503636f6d0000060001076578616d706c6503636f6d000006000100000e10003d036e7331076578616d706c6503636f6d000a686f73746d6173746572076578616d706c6503636f6d0078c423a500001c2000000384001275000000012c");
+}
+
+pub fn c_soa() -> Bytes
+  intent "試験ベクトルのワイヤー形式"
+  requires none
+  ensures none
+  effects none
+{
+  return hex(&"123481800001000100000000076578616d706c6503636f6d0000060001c00c0006000100000e100027036e7331c00c0a686f73746d6173746572c00c78c423a500001c2000000384001275000000012c");
+}
+
+fn rec_mx_an0() -> Record
+  intent "試験ベクトルのレコード"
+  requires none
+  ensures none
+  effects none
+{
+  return new_record(name(&"example.com"), 1, 300, RData.Mx(10, name(&"mail.example.com")));
+}
+
+pub fn model_mx() -> Message
+  intent "試験ベクトルのメッセージ"
+  requires none
+  ensures none
+  effects none
+{
+  let mut qs = List.new();
+  qs.push(new_question(name(&"example.com"), 15, 1));
+  let mut an = List.new();
+  an.push(rec_mx_an0());
+  let mut ns = List.new();
+  let mut ar = List.new();
+  return new_message(new_header(4660, 33152), qs, an, ns, ar, None);
+}
+
+pub fn u_mx() -> Bytes
+  intent "試験ベクトルのワイヤー形式"
+  requires none
+  ensures none
+  effects none
+{
+  return hex(&"123481800001000100000000076578616d706c6503636f6d00000f0001076578616d706c6503636f6d00000f00010000012c0014000a046d61696c076578616d706c6503636f6d00");
+}
+
+pub fn c_mx() -> Bytes
+  intent "試験ベクトルのワイヤー形式"
+  requires none
+  ensures none
+  effects none
+{
+  return hex(&"123481800001000100000000076578616d706c6503636f6d00000f0001c00c000f00010000012c0009000a046d61696cc00c");
+}
+
+fn rec_txt_an0() -> Record
+  intent "試験ベクトルのレコード"
+  requires none
+  ensures none
+  effects none
+{
+  let mut strings = List.new();
+  strings.push(hex(&"763d73706631202d616c6c"));
+  strings.push(hex(&""));
+  strings.push(hex(&"787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878"));
+  return new_record(name(&"example.com"), 1, 300, RData.Txt(strings));
+}
+
+pub fn model_txt() -> Message
+  intent "試験ベクトルのメッセージ"
+  requires none
+  ensures none
+  effects none
+{
+  let mut qs = List.new();
+  qs.push(new_question(name(&"example.com"), 16, 1));
+  let mut an = List.new();
+  an.push(rec_txt_an0());
+  let mut ns = List.new();
+  let mut ar = List.new();
+  return new_message(new_header(4660, 33152), qs, an, ns, ar, None);
+}
+
+pub fn u_txt() -> Bytes
+  intent "試験ベクトルのワイヤー形式"
+  requires none
+  ensures none
+  effects none
+{
+  return hex(&"123481800001000100000000076578616d706c6503636f6d0000100001076578616d706c6503636f6d00001000010000012c010d0b763d73706631202d616c6c00ff787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878");
+}
+
+pub fn c_txt() -> Bytes
+  intent "試験ベクトルのワイヤー形式"
+  requires none
+  ensures none
+  effects none
+{
+  return hex(&"123481800001000100000000076578616d706c6503636f6d0000100001c00c001000010000012c010d0b763d73706631202d616c6c00ff787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878");
+}
+
+fn rec_srv_an0() -> Record
+  intent "試験ベクトルのレコード"
+  requires none
+  ensures none
+  effects none
+{
+  return new_record(name(&"_sip._tcp.example.com"), 1, 300, RData.Srv(10, 60, 5060, name(&"sip.example.com")));
+}
+
+pub fn model_srv() -> Message
+  intent "試験ベクトルのメッセージ"
+  requires none
+  ensures none
+  effects none
+{
+  let mut qs = List.new();
+  qs.push(new_question(name(&"_sip._tcp.example.com"), 33, 1));
+  let mut an = List.new();
+  an.push(rec_srv_an0());
+  let mut ns = List.new();
+  let mut ar = List.new();
+  return new_message(new_header(4660, 33152), qs, an, ns, ar, None);
+}
+
+pub fn u_srv() -> Bytes
+  intent "試験ベクトルのワイヤー形式"
+  requires none
+  ensures none
+  effects none
+{
+  return hex(&"123481800001000100000000045f736970045f746370076578616d706c6503636f6d0000210001045f736970045f746370076578616d706c6503636f6d00002100010000012c0017000a003c13c403736970076578616d706c6503636f6d00");
+}
+
+pub fn c_srv() -> Bytes
+  intent "試験ベクトルのワイヤー形式"
+  requires none
+  ensures none
+  effects none
+{
+  return hex(&"123481800001000100000000045f736970045f746370076578616d706c6503636f6d0000210001c00c002100010000012c0017000a003c13c403736970076578616d706c6503636f6d00");
+}
+
+fn rec_caa_an0() -> Record
+  intent "試験ベクトルのレコード"
+  requires none
+  ensures none
+  effects none
+{
+  return new_record(name(&"example.com"), 1, 300, RData.Caa(0, hex(&"6973737565"), hex(&"63612e6578616d706c65")));
+}
+
+pub fn model_caa() -> Message
+  intent "試験ベクトルのメッセージ"
+  requires none
+  ensures none
+  effects none
+{
+  let mut qs = List.new();
+  qs.push(new_question(name(&"example.com"), 257, 1));
+  let mut an = List.new();
+  an.push(rec_caa_an0());
+  let mut ns = List.new();
+  let mut ar = List.new();
+  return new_message(new_header(4660, 33152), qs, an, ns, ar, None);
+}
+
+pub fn u_caa() -> Bytes
+  intent "試験ベクトルのワイヤー形式"
+  requires none
+  ensures none
+  effects none
+{
+  return hex(&"123481800001000100000000076578616d706c6503636f6d0001010001076578616d706c6503636f6d00010100010000012c00110005697373756563612e6578616d706c65");
+}
+
+pub fn c_caa() -> Bytes
+  intent "試験ベクトルのワイヤー形式"
+  requires none
+  ensures none
+  effects none
+{
+  return hex(&"123481800001000100000000076578616d706c6503636f6d0001010001c00c010100010000012c00110005697373756563612e6578616d706c65");
+}
+
+fn rec_opaque_an0() -> Record
+  intent "試験ベクトルのレコード"
+  requires none
+  ensures none
+  effects none
+{
+  return new_record(name(&"example.com"), 1, 7, RData.Opaque(65280, hex(&"01020300ff")));
+}
+
+pub fn model_opaque() -> Message
+  intent "試験ベクトルのメッセージ"
+  requires none
+  ensures none
+  effects none
+{
+  let mut qs = List.new();
+  qs.push(new_question(name(&"example.com"), 65280, 1));
+  let mut an = List.new();
+  an.push(rec_opaque_an0());
+  let mut ns = List.new();
+  let mut ar = List.new();
+  return new_message(new_header(4660, 33152), qs, an, ns, ar, None);
+}
+
+pub fn u_opaque() -> Bytes
+  intent "試験ベクトルのワイヤー形式"
+  requires none
+  ensures none
+  effects none
+{
+  return hex(&"123481800001000100000000076578616d706c6503636f6d00ff000001076578616d706c6503636f6d00ff00000100000007000501020300ff");
+}
+
+pub fn c_opaque() -> Bytes
+  intent "試験ベクトルのワイヤー形式"
+  requires none
+  ensures none
+  effects none
+{
+  return hex(&"123481800001000100000000076578616d706c6503636f6d00ff000001c00cff00000100000007000501020300ff");
+}
+
+fn rec_opaque_empty_an0() -> Record
+  intent "試験ベクトルのレコード"
+  requires none
+  ensures none
+  effects none
+{
+  return new_record(name(&"example.com"), 1, 0, RData.Opaque(65281, hex(&"")));
+}
+
+pub fn model_opaque_empty() -> Message
+  intent "試験ベクトルのメッセージ"
+  requires none
+  ensures none
+  effects none
+{
+  let mut qs = List.new();
+  qs.push(new_question(name(&"example.com"), 65281, 1));
+  let mut an = List.new();
+  an.push(rec_opaque_empty_an0());
+  let mut ns = List.new();
+  let mut ar = List.new();
+  return new_message(new_header(4660, 33152), qs, an, ns, ar, None);
+}
+
+pub fn u_opaque_empty() -> Bytes
+  intent "試験ベクトルのワイヤー形式"
+  requires none
+  ensures none
+  effects none
+{
+  return hex(&"123481800001000100000000076578616d706c6503636f6d00ff010001076578616d706c6503636f6d00ff010001000000000000");
+}
+
+pub fn c_opaque_empty() -> Bytes
+  intent "試験ベクトルのワイヤー形式"
+  requires none
+  ensures none
+  effects none
+{
+  return hex(&"123481800001000100000000076578616d706c6503636f6d00ff010001c00cff010001000000000000");
+}
+
+fn rec_multi_an0() -> Record
+  intent "試験ベクトルのレコード"
+  requires none
+  ensures none
+  effects none
+{
+  return new_record(name(&"www.example.com"), 1, 300, RData.Cname(name(&"web.example.com")));
+}
+
+fn rec_multi_an1() -> Record
+  intent "試験ベクトルのレコード"
+  requires none
+  ensures none
+  effects none
+{
+  return new_record(name(&"web.example.com"), 1, 300, RData.A(3221225994));
+}
+
+fn rec_multi_an2() -> Record
+  intent "試験ベクトルのレコード"
+  requires none
+  ensures none
+  effects none
+{
+  return new_record(name(&"web.example.com"), 1, 300, RData.A(3221225995));
+}
+
+fn rec_multi_ns0() -> Record
+  intent "試験ベクトルのレコード"
+  requires none
+  ensures none
+  effects none
+{
+  return new_record(name(&"example.com"), 1, 86400, RData.Ns(name(&"ns1.example.com")));
+}
+
+fn rec_multi_ar0() -> Record
+  intent "試験ベクトルのレコード"
+  requires none
+  ensures none
+  effects none
+{
+  return new_record(name(&"ns1.example.com"), 1, 86400, RData.A(3221226037));
+}
+
+fn rec_multi_ar1() -> Record
+  intent "試験ベクトルのレコード"
+  requires none
+  ensures none
+  effects none
+{
+  return new_record(name(&"ns1.example.com"), 1, 86400, RData.Aaaa(hex(&"20010db8000000000000000000000053")));
+}
+
+pub fn model_multi() -> Message
+  intent "試験ベクトルのメッセージ"
+  requires none
+  ensures none
+  effects none
+{
+  let mut qs = List.new();
+  qs.push(new_question(name(&"www.example.com"), 1, 1));
+  let mut an = List.new();
+  an.push(rec_multi_an0());
+  an.push(rec_multi_an1());
+  an.push(rec_multi_an2());
+  let mut ns = List.new();
+  ns.push(rec_multi_ns0());
+  let mut ar = List.new();
+  ar.push(rec_multi_ar0());
+  ar.push(rec_multi_ar1());
+  return new_message(new_header(4660, 33152), qs, an, ns, ar, Some(new_edns(1232, 0, 0, 32768, hex(&"000a00080001020304050607"))));
+}
+
+pub fn u_multi() -> Bytes
+  intent "試験ベクトルのワイヤー形式"
+  requires none
+  ensures none
+  effects none
+{
+  return hex(&"12348180000100030001000303777777076578616d706c6503636f6d000001000103777777076578616d706c6503636f6d00000500010000012c001103776562076578616d706c6503636f6d0003776562076578616d706c6503636f6d00000100010000012c0004c000020a03776562076578616d706c6503636f6d00000100010000012c0004c000020b076578616d706c6503636f6d0000020001000151800011036e7331076578616d706c6503636f6d00036e7331076578616d706c6503636f6d0000010001000151800004c0000235036e7331076578616d706c6503636f6d00001c000100015180001020010db800000000000000000000005300002904d000008000000c000a00080001020304050607");
+}
+
+pub fn c_multi() -> Bytes
+  intent "試験ベクトルのワイヤー形式"
+  requires none
+  ensures none
+  effects none
+{
+  return hex(&"12348180000100030001000303777777076578616d706c6503636f6d0000010001c00c000500010000012c000603776562c010c02d000100010000012c0004c000020ac02d000100010000012c0004c000020bc01000020001000151800006036e7331c010c05f00010001000151800004c0000235c05f001c000100015180001020010db800000000000000000000005300002904d000008000000c000a00080001020304050607");
+}
+
+pub fn model_edns_only() -> Message
+  intent "試験ベクトルのメッセージ"
+  requires none
+  ensures none
+  effects none
+{
+  let mut qs = List.new();
+  qs.push(new_question(name(&"example.com"), 1, 1));
+  let mut an = List.new();
+  let mut ns = List.new();
+  let mut ar = List.new();
+  return new_message(new_header(4660, 33152), qs, an, ns, ar, Some(new_edns(4096, 1, 0, 0, hex(&""))));
+}
+
+pub fn u_edns_only() -> Bytes
+  intent "試験ベクトルのワイヤー形式"
+  requires none
+  ensures none
+  effects none
+{
+  return hex(&"123481800001000000000001076578616d706c6503636f6d00000100010000291000010000000000");
+}
+
+pub fn c_edns_only() -> Bytes
+  intent "試験ベクトルのワイヤー形式"
+  requires none
+  ensures none
+  effects none
+{
+  return hex(&"123481800001000000000001076578616d706c6503636f6d00000100010000291000010000000000");
+}
+
+pub fn case_count() -> Int
+  intent "ベクトルの件数"
+  requires none
+  ensures none
+  effects none
+{
+  return 13;
+}

@@ -1,0 +1,392 @@
+// DNS メッセージの符号化（RFC 1035・RFC 6891）。ADR 0073 決定 2・7 第 1 段。
+// compress が true のとき、名前を圧縮する（質問・レコードの所有者名と、NS・CNAME・SOA・MX の名前）。
+// SRV の目的の名前は RFC 2782 により圧縮しない。圧縮は完全一致（大文字小文字を区別）で、ポインタの宛先は先頭から 16,383 バイト以内。
+// 範囲外の数値・不正な名前・長すぎる文字列やメッセージは、符号化せず WireError で返す。
+
+module dns.encode
+  targets server
+  trust none
+
+use dns.decode.check_options;
+use dns.name.validate_wire;
+use dns.types.Message;
+use dns.types.RData;
+use dns.types.WireError;
+use dns.types.rdata_type;
+
+fn unit()
+  intent "Unit の値を作る（`Ok(unit())`。値としての `Unit` は lowering が未対応のため）"
+  requires none
+  ensures none
+  effects none
+{}
+
+fn in_range(v: Int, max: Int) -> Result<Int, WireError>
+  intent "0 以上 max 以下かを確かめる"
+  requires 0 <= max
+  ensures none
+  effects none
+{
+  if v < 0 || v > max {
+    return Err(WireError.ValueOutOfRange);
+  }
+  return Ok(v);
+}
+
+fn put_u8(out: &mut Bytes, v: Int) -> Result<Int, WireError>
+  intent "1 バイトの数を書く"
+  requires none
+  ensures none
+  effects none
+{
+  in_range(v, 255)?;
+  out.push(v);
+  return Ok(v);
+}
+
+fn put_u16(out: &mut Bytes, v: Int) -> Result<Int, WireError>
+  intent "2 バイトの数を書く"
+  requires none
+  ensures none
+  effects none
+{
+  in_range(v, 65535)?;
+  out.push_u16_be(v);
+  return Ok(v);
+}
+
+fn put_u32(out: &mut Bytes, v: Int) -> Result<Int, WireError>
+  intent "4 バイトの数を書く"
+  requires none
+  ensures none
+  effects none
+{
+  in_range(v, 4294967295)?;
+  out.push_u32_be(v);
+  return Ok(v);
+}
+
+// 書いた 2 バイトの長さを、後から書き換える。
+fn patch_u16(out: &mut Bytes, pos: Int, v: Int) -> Result<Int, WireError>
+  intent "既に書いた 2 バイトを書き換える"
+  requires 0 <= pos
+  ensures none
+  effects none
+{
+  in_range(v, 65535)?;
+  out.set(pos, v / 256).map_err(|e| WireError.ValueOutOfRange)?;
+  out.set(pos + 1, v % 256).map_err(|e| WireError.ValueOutOfRange)?;
+  return Ok(v);
+}
+
+fn slice_of(b: &Bytes, start: Int, end: Int) -> Result<Bytes, WireError>
+  intent "Bytes の一部を複製する"
+  requires none
+  ensures none
+  effects none
+{
+  if start < 0 || end < start || end > b.byte_len() {
+    return Err(WireError.InvalidName);
+  }
+  return b.slice(start, end).map_err(|e| WireError.InvalidName);
+}
+
+// 圧縮の表から、suffix に一致する宛先を探す。なければ -1。
+// 表の位置の値は「オフセット × 32 + 深さ」。深さは、その位置から名前を読むときにたどるポインタの数。
+// 復号は連鎖を 16 回までしかたどらないので、ポインタを 1 つ足しても 16 回を超えない（深さ 15 以下）宛先だけを使う。
+fn find_suffix(names: &List<Bytes>, offs: &List<Int>, suffix: &Bytes) -> Result<Int, WireError>
+  intent "圧縮の表から名前の末尾に一致する位置を探す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut k = 0;
+  let mut found = 0 - 1;
+  while found < 0 && k < names.len() {
+    match names.get(k) {
+      Some(cand) => {
+        if cand == suffix {
+          match offs.get(k) {
+            Some(o) => {
+              if o % 32 <= 15 {
+                found = o;
+              }
+            }
+            None => {}
+          }
+        }
+      }
+      None => {}
+    }
+    k = k + 1;
+  }
+  return Ok(found);
+}
+
+fn write_name(out: &mut Bytes, name: &Bytes, compress: Bool, names: &mut List<Bytes>, offs: &mut List<Int>) -> Result<Int, WireError>
+  intent "名前を書く。compress なら、表にある末尾へのポインタに置き換え、新しい末尾を表に足す"
+  requires none
+  ensures none
+  effects none
+{
+  validate_wire(&name)?;
+  let base = out.byte_len();
+  if !compress {
+    out.extend(&name);
+    return Ok(base);
+  }
+  let total = name.byte_len();
+  let mut i = 0;
+  let mut target = 0 - 1;
+  while target < 0 && i + 1 < total {
+    let suffix = slice_of(&name, i, total)?;
+    target = find_suffix(&names, &offs, &suffix)?;
+    if target < 0 {
+      i = i + 1 + name.get(i).unwrap_or(0);
+    }
+  }
+  // 位置 0 から i の手前までのラベルを書き、その各境界の末尾を表に足す。
+  // ポインタで終わる場合、足す末尾の深さは宛先の深さ + 1。ラベルだけで終わる場合は 0。
+  let head = slice_of(&name, 0, i)?;
+  out.extend(&head);
+  let depth = match target >= 0 {
+    true => target % 32 + 1,
+    false => 0,
+  };
+  let mut j = 0;
+  while j < i {
+    if base + j < 16384 {
+      names.push(slice_of(&name, j, total)?);
+      offs.push((base + j) * 32 + depth);
+    }
+    j = j + 1 + name.get(j).unwrap_or(0);
+  }
+  if target >= 0 {
+    let at = target / 32;
+    out.push(192 + at / 256);
+    out.push(at % 256);
+  } else {
+    out.push(0);
+  }
+  return Ok(base);
+}
+
+fn write_txt(out: &mut Bytes, strings: &List<Bytes>) -> Result<Int, WireError>
+  intent "TXT の文字列を書く（1 つ以上、各 255 バイト以下）"
+  requires none
+  ensures none
+  effects none
+{
+  if strings.len() == 0 {
+    return Err(WireError.ValueOutOfRange);
+  }
+  let mut k = 0;
+  while k < strings.len() {
+    match strings.get(k) {
+      Some(s) => {
+        if s.byte_len() > 255 {
+          return Err(WireError.TxtStringTooLong);
+        }
+        out.push(s.byte_len());
+        out.extend(&s);
+      }
+      None => {}
+    }
+    k = k + 1;
+  }
+  return Ok(strings.len());
+}
+
+// 型付きの変種で表す種別（決定 3 の 9 種）か。
+fn is_typed(t: Int) -> Bool
+  intent "型付きの変種を持つ種別か"
+  requires none
+  ensures none
+  effects none
+{
+  return t == 1 || t == 2 || t == 5 || t == 6 || t == 15 || t == 16 || t == 28 || t == 33 || t == 257;
+}
+
+fn write_rdata(out: &mut Bytes, rd: &RData, compress: Bool, names: &mut List<Bytes>, offs: &mut List<Int>) -> Result<Int, WireError>
+  intent "RDATA を書く"
+  requires none
+  ensures none
+  effects none
+{
+  match rd {
+    RData.A(a) => {
+      put_u32(&mut out, a)?;
+    }
+    RData.Aaaa(a) => {
+      if a.byte_len() != 16 {
+        return Err(WireError.ValueOutOfRange);
+      }
+      out.extend(&a);
+    }
+    RData.Ns(n) => {
+      write_name(&mut out, &n, compress, &mut names, &mut offs)?;
+    }
+    RData.Cname(n) => {
+      write_name(&mut out, &n, compress, &mut names, &mut offs)?;
+    }
+    RData.Soa(m, r, serial, refresh, retry, expire, minimum) => {
+      write_name(&mut out, &m, compress, &mut names, &mut offs)?;
+      write_name(&mut out, &r, compress, &mut names, &mut offs)?;
+      put_u32(&mut out, serial)?;
+      put_u32(&mut out, refresh)?;
+      put_u32(&mut out, retry)?;
+      put_u32(&mut out, expire)?;
+      put_u32(&mut out, minimum)?;
+    }
+    RData.Mx(pref, n) => {
+      put_u16(&mut out, pref)?;
+      write_name(&mut out, &n, compress, &mut names, &mut offs)?;
+    }
+    RData.Txt(strings) => {
+      write_txt(&mut out, &strings)?;
+    }
+    RData.Srv(prio, weight, port, n) => {
+      put_u16(&mut out, prio)?;
+      put_u16(&mut out, weight)?;
+      put_u16(&mut out, port)?;
+      write_name(&mut out, &n, false, &mut names, &mut offs)?;
+    }
+    RData.Caa(flags, tag, value) => {
+      put_u8(&mut out, flags)?;
+      if tag.byte_len() > 255 {
+        return Err(WireError.ValueOutOfRange);
+      }
+      out.push(tag.byte_len());
+      out.extend(&tag);
+      out.extend(&value);
+    }
+    RData.Opaque(t, d) => {
+      // OPT は Message.edns で表す。決定 3 の 9 種は型付きの変種で表す（不透明では往復できない）。
+      if t == 41 {
+        return Err(WireError.BadOptPosition);
+      }
+      if is_typed(t) {
+        return Err(WireError.ValueOutOfRange);
+      }
+      out.extend(&d);
+    }
+  }
+  return Ok(out.byte_len());
+}
+
+fn write_record(out: &mut Bytes, name: &Bytes, rtype: Int, rclass: Int, ttl: Int, rd: &RData, compress: Bool, names: &mut List<Bytes>, offs: &mut List<Int>) -> Result<Int, WireError>
+  intent "リソースレコードを 1 つ書く。RDLENGTH は RDATA を書いた後に埋める"
+  requires none
+  ensures none
+  effects none
+{
+  write_name(&mut out, &name, compress, &mut names, &mut offs)?;
+  put_u16(&mut out, rtype)?;
+  put_u16(&mut out, rclass)?;
+  put_u32(&mut out, ttl)?;
+  let len_pos = out.byte_len();
+  put_u16(&mut out, 0)?;
+  write_rdata(&mut out, &rd, compress, &mut names, &mut offs)?;
+  let rdlen = out.byte_len() - len_pos - 2;
+  patch_u16(&mut out, len_pos, rdlen)?;
+  return Ok(rdlen);
+}
+
+fn write_edns(out: &mut Bytes, udp_size: Int, ext_rcode: Int, version: Int, flags: Int, options: &Bytes) -> Result<Int, WireError>
+  intent "OPT 擬似レコードを書く（所有者名はルート）"
+  requires none
+  ensures none
+  effects none
+{
+  in_range(ext_rcode, 255)?;
+  in_range(version, 255)?;
+  in_range(flags, 65535)?;
+  check_options(&options, 0, options.byte_len()).map_err(|e| WireError.ValueOutOfRange)?;
+  out.push(0);
+  put_u16(&mut out, 41)?;
+  put_u16(&mut out, udp_size)?;
+  put_u32(&mut out, ext_rcode * 16777216 + version * 65536 + flags)?;
+  put_u16(&mut out, options.byte_len())?;
+  out.extend(&options);
+  return Ok(out.byte_len());
+}
+
+pub fn encode_message(m: &Message, compress: Bool) -> Result<Bytes, WireError>
+  intent "メッセージを符号化する。範囲外・不正な名前・65,535 バイト超は WireError"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  let mut names = List.new();
+  let mut offs = List.new();
+  let qd = m.questions.len();
+  let an = m.answers.len();
+  let ns = m.authority.len();
+  let extra = match m.edns {
+    Some(e) => 1,
+    None => 0,
+  };
+  let ar = m.additional.len() + extra;
+  put_u16(&mut out, m.header.id)?;
+  put_u16(&mut out, m.header.flags)?;
+  if qd > 65535 || an > 65535 || ns > 65535 || ar > 65535 {
+    return Err(WireError.MessageTooLarge);
+  }
+  put_u16(&mut out, qd)?;
+  put_u16(&mut out, an)?;
+  put_u16(&mut out, ns)?;
+  put_u16(&mut out, ar)?;
+  let mut i = 0;
+  while i < qd {
+    match m.questions.get(i) {
+      Some(q) => {
+        write_name(&mut out, &q.name, compress, &mut names, &mut offs)?;
+        put_u16(&mut out, q.qtype)?;
+        put_u16(&mut out, q.qclass)?;
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  i = 0;
+  while i < an {
+    match m.answers.get(i) {
+      Some(r) => {
+        write_record(&mut out, &r.name, rdata_type(&r.rdata), r.rclass, r.ttl, &r.rdata, compress, &mut names, &mut offs)?;
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  i = 0;
+  while i < ns {
+    match m.authority.get(i) {
+      Some(r) => {
+        write_record(&mut out, &r.name, rdata_type(&r.rdata), r.rclass, r.ttl, &r.rdata, compress, &mut names, &mut offs)?;
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  i = 0;
+  while i < m.additional.len() {
+    match m.additional.get(i) {
+      Some(r) => {
+        write_record(&mut out, &r.name, rdata_type(&r.rdata), r.rclass, r.ttl, &r.rdata, compress, &mut names, &mut offs)?;
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  match m.edns {
+    Some(e) => {
+      write_edns(&mut out, e.udp_size, e.ext_rcode, e.version, e.flags, &e.options)?;
+    }
+    None => {}
+  }
+  if out.byte_len() > 65535 {
+    return Err(WireError.MessageTooLarge);
+  }
+  return Ok(out);
+}

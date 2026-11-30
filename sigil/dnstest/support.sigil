@@ -1,0 +1,77 @@
+// 試験の補助（16 進文字列から Bytes、名前の短縮記法など）。ADR 0073 決定 7 第 1 段。
+
+module dnstest.support
+  targets server
+  trust none
+
+use dns.name.from_dotted;
+
+fn nibble(c: Int) -> Int
+  intent "16 進の 1 文字（ASCII）を 0〜15 にする。16 進でなければ -1"
+  requires none
+  ensures none
+  effects none
+{
+  if c >= 48 && c <= 57 {
+    return c - 48;
+  }
+  if c >= 97 && c <= 102 {
+    return c - 97 + 10;
+  }
+  if c >= 65 && c <= 70 {
+    return c - 65 + 10;
+  }
+  return 0 - 1;
+}
+
+// 16 進の文字列を Bytes にする。空白は読み飛ばす。16 進でない文字や奇数桁は、空の Bytes にして返す（試験が必ず落ちる）。
+pub fn hex(s: &String) -> Bytes
+  intent "16 進の文字列を Bytes にする"
+  requires none
+  ensures none
+  effects none
+{
+  let text = s.as_bytes();
+  let mut out = Bytes.new();
+  let mut hi = 0 - 1;
+  let mut i = 0;
+  while i < text.byte_len() {
+    let c = text.get(i).unwrap_or(32);
+    if c != 32 {
+      let v = nibble(c);
+      if v < 0 {
+        return Bytes.new();
+      }
+      if hi < 0 {
+        hi = v;
+      } else {
+        out.push(hi * 16 + v);
+        hi = 0 - 1;
+      }
+    }
+    i = i + 1;
+  }
+  if hi >= 0 {
+    return Bytes.new();
+  }
+  return out;
+}
+
+// 点区切りの名前をワイヤー形式にする。不正なら空の Bytes を返す（試験が必ず落ちる）。
+pub fn name(s: &String) -> Bytes
+  intent "点区切りの名前をワイヤー形式にする"
+  requires none
+  ensures none
+  effects none
+{
+  return from_dotted(&s).unwrap_or(Bytes.new());
+}
+
+pub fn same(a: &Bytes, b: &Bytes) -> Bool
+  intent "2 つの Bytes が等しいか"
+  requires none
+  ensures none
+  effects none
+{
+  return a == b;
+}

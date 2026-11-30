@@ -1,0 +1,84 @@
+// 名前の検査と変換（ワイヤー形式の Bytes）。ADR 0073 決定 7 第 1 段。
+// ワイヤー形式: 長さ（1〜63）付きのラベルの並びと、末尾の 0 が 1 バイト。全体で最大 255 バイト。
+
+module dns.name
+  targets server
+  trust none
+
+use dns.types.WireError;
+
+// ワイヤー形式として正しいかを調べる。正しければ名前の長さ（バイト数）を返す。
+pub fn validate_wire(n: &Bytes) -> Result<Int, WireError>
+  intent "ワイヤー形式の名前を検査し、長さを返す"
+  requires none
+  ensures none
+  effects none
+{
+  let total = n.byte_len();
+  if total > 255 {
+    return Err(WireError.NameTooLong);
+  }
+  let mut pos = 0;
+  let mut done = false;
+  while !done {
+    let len = n.get(pos).ok_or(WireError.InvalidName)?;
+    if len == 0 {
+      done = true;
+    } else {
+      if len > 63 {
+        return Err(WireError.LabelTooLong);
+      }
+      pos = pos + 1 + len;
+    }
+  }
+  if pos + 1 != total {
+    return Err(WireError.InvalidName);
+  }
+  return Ok(total);
+}
+
+// 点区切りの文字列（末尾の点は付けても付けなくてもよい。"" と "." はルート）をワイヤー形式にする。
+// エスケープは扱わない（ラベルの文字は 1 バイトずつそのまま）。空のラベル（".." など）は拒否する。
+pub fn from_dotted(s: &String) -> Result<Bytes, WireError>
+  intent "点区切りの名前をワイヤー形式にする"
+  requires none
+  ensures none
+  effects none
+{
+  let text = s.as_bytes();
+  let mut out = Bytes.new();
+  let mut label = Bytes.new();
+  let mut i = 0;
+  let n = text.byte_len();
+  while i < n {
+    let c = text.get(i).ok_or(WireError.InvalidName)?;
+    if c == 46 {
+      if label.byte_len() == 0 {
+        // 空のラベルは、全体が "." のときだけ許す（ルート）。
+        if n != 1 {
+          return Err(WireError.InvalidName);
+        }
+      } else {
+        if label.byte_len() > 63 {
+          return Err(WireError.LabelTooLong);
+        }
+        out.push(label.byte_len());
+        out.extend(&label);
+        label = Bytes.new();
+      }
+    } else {
+      label.push(c);
+    }
+    i = i + 1;
+  }
+  if label.byte_len() > 0 {
+    if label.byte_len() > 63 {
+      return Err(WireError.LabelTooLong);
+    }
+    out.push(label.byte_len());
+    out.extend(&label);
+  }
+  out.push(0);
+  validate_wire(&out)?;
+  return Ok(out);
+}

@@ -1,0 +1,294 @@
+// ファジング（ADR 0073 決定 7 第 1 段の完了条件）。
+// 乱数の種 7291 から、決定的に変異入力を作る（線形合同法。状態は 31 ビット）。変異の元は、試験ベクトルの正しいメッセージ（非圧縮・圧縮）。
+//   digest128: 最初の 128 通りの変異入力のダイジェスト（SHA-256 の先頭 7 バイトを整数にしたもの）。tests/expected/ の値と一致しなければならない。
+//   run:       種 7291 から 10,000 件の変異入力を復号にかけ、不変条件が破れた件数を返す（0 が合格）。クラッシュ（異常停止）・ハングは、プロセスの終了コードで分かる。
+// 不変条件: 復号は必ず Ok か Err で終わる。Ok なら、非圧縮・圧縮の両方で符号化でき、その復号結果の非圧縮の符号化は、元の復号結果の非圧縮の符号化と一致する。
+
+module dnstest.fuzz
+  targets server
+  trust none
+
+use dns.decode.decode_message;
+use dns.encode.encode_message;
+use dns.types.Message;
+use dns.types.WireError;
+use dnstest.vectors.c_edns_only;
+use dnstest.vectors.c_multi;
+use dnstest.vectors.c_soa;
+use dnstest.vectors.c_srv;
+use dnstest.vectors.c_txt;
+use dnstest.vectors.u_a;
+use dnstest.vectors.u_caa;
+use dnstest.vectors.u_multi;
+use dnstest.vectors.u_opaque;
+
+// 線形合同法（ANSI C の定数、法 2^31）。状態 × 1103515245 は 2^31 × 2^31 に収まり、64 ビットの Int を超えない。
+fn next(seed: Int) -> Int
+  intent "乱数の状態を 1 つ進める"
+  requires 0 <= seed && seed < 2147483648
+  ensures 0 <= result && result < 2147483648
+  effects none
+{
+  return (seed * 1103515245 + 12345) % 2147483648;
+}
+
+// 上位ビットを使う（下位ビットは周期が短い）。
+fn pick(seed: Int, n: Int) -> Int
+  intent "状態から 0 以上 n 未満の整数を取り出す"
+  requires 1 <= n && n <= 65536 && 0 <= seed && seed < 2147483648
+  ensures 0 <= result && result < n
+  effects none
+{
+  return seed / 65536 % n;
+}
+
+// 元のメッセージの 1 つを、番号で選ぶ。
+fn corpus(i: Int) -> Bytes
+  intent "変異の元になる正しいメッセージを返す（9 通り）"
+  requires 0 <= i && i < 9
+  ensures none
+  effects none
+{
+  return match i {
+    0 => u_a(),
+    1 => u_caa(),
+    2 => u_multi(),
+    3 => u_opaque(),
+    4 => c_multi(),
+    5 => c_soa(),
+    6 => c_srv(),
+    7 => c_txt(),
+    _ => c_edns_only(),
+  };
+}
+
+fn slice_or_empty(b: &Bytes, start: Int, end: Int) -> Bytes
+  intent "範囲が正しければ複製し、そうでなければ空にする"
+  requires none
+  ensures none
+  effects none
+{
+  if start < 0 || end < start || end > b.byte_len() {
+    return Bytes.new();
+  }
+  return b.slice(start, end).unwrap_or(Bytes.new());
+}
+
+// 変異を 1 つ当てる。seed を進めた値と、変異後のメッセージを返す。
+fn mutate_once(b: Bytes, seed: Int) -> (Bytes, Int)
+  intent "メッセージに変異を 1 つ当てる（バイトの置換・切り詰め・挿入・削除・ポインタ・極端な値）"
+  requires 0 <= seed && seed < 2147483648
+  ensures none
+  effects none
+{
+  let len = b.byte_len();
+  if len == 0 {
+    return (b, next(seed));
+  }
+  let s1 = next(seed);
+  let op = pick(s1, 8);
+  let s2 = next(s1);
+  let pos = pick(s2, len);
+  let s3 = next(s2);
+  let val = pick(s3, 256);
+  let s4 = next(s3);
+  let mut out = b;
+  if op == 0 {
+    // 1 バイトの置換。
+    let _ = out.set(pos, val);
+  }
+  if op == 1 {
+    // 切り詰め。
+    out = slice_or_empty(&out, 0, pos);
+  }
+  if op == 2 {
+    // 挿入。
+    let head = slice_or_empty(&out, 0, pos);
+    let tail = slice_or_empty(&out, pos, len);
+    let mut mid = head;
+    mid.push(val);
+    mid.extend(&tail);
+    out = mid;
+  }
+  if op == 3 {
+    // 削除。
+    let head = slice_or_empty(&out, 0, pos);
+    let tail = slice_or_empty(&out, pos + 1, len);
+    let mut mid = head;
+    mid.extend(&tail);
+    out = mid;
+  }
+  if op == 4 {
+    // 圧縮ポインタに置き換える（上位 2 ビットを 11 にして、宛先は 14 ビットの乱数）。
+    let _ = out.set(pos, 192 + val % 64);
+    let _ = out.set(pos + 1, pick(s4, 256));
+  }
+  if op == 5 {
+    // 極端な値（0・255）に置き換える。
+    let _ = out.set(pos, val % 2 * 255);
+  }
+  if op == 6 {
+    // 2 バイトの長さ欄などを 0xFFFF にする。
+    let _ = out.set(pos, 255);
+    let _ = out.set(pos + 1, 255);
+  }
+  if op == 7 {
+    // 範囲の複製（同じ範囲を 2 度並べる）。
+    let end = pos + 1 + pick(s4, 24);
+    let part = slice_or_empty(&out, pos, end);
+    let head = slice_or_empty(&out, 0, end);
+    let tail = slice_or_empty(&out, end, len);
+    let mut mid = head;
+    mid.extend(&part);
+    mid.extend(&tail);
+    out = mid;
+  }
+  return (out, s4);
+}
+
+// 元のメッセージを選び、1〜3 回の変異を当てる。
+fn make_input(seed: Int) -> (Bytes, Int)
+  intent "1 件の変異入力を作る"
+  requires 0 <= seed && seed < 2147483648
+  ensures none
+  effects none
+{
+  let s1 = next(seed);
+  let base = corpus(pick(s1, 9));
+  let s2 = next(s1);
+  let times = 1 + pick(s2, 3);
+  let mut cur = base;
+  let mut st = next(s2);
+  let mut i = 0;
+  while i < times {
+    let (m, s) = mutate_once(cur, st);
+    cur = m;
+    st = s;
+    i = i + 1;
+  }
+  return (cur, st);
+}
+
+// 復号に成功したメッセージについて、不変条件が成り立てば Ok(0)、破れていれば Ok(1)。
+fn invariants_of(m: &Message) -> Result<Int, WireError>
+  intent "復号に成功したメッセージが、符号化し直せて、結果が変わらないことを確かめる"
+  requires none
+  ensures none
+  effects none
+{
+  let plain = encode_message(&m, false)?;
+  let packed = encode_message(&m, true)?;
+  let from_plain = decode_message(&plain)?;
+  let from_packed = decode_message(&packed)?;
+  if encode_message(&from_plain, false)? != plain {
+    return Ok(1);
+  }
+  if encode_message(&from_packed, false)? != plain {
+    return Ok(1);
+  }
+  return Ok(0);
+}
+
+// 1 件の入力に対して、不変条件を確かめる。復号の失敗（Err）は許す。復号に成功したのに符号化し直せない場合は破れとして数える。
+// 戻り値は（破れた件数 0 または 1、復号に成功したなら 1）。
+fn check_input(b: &Bytes) -> (Int, Int)
+  intent "1 件の入力に対して、不変条件を確かめる"
+  requires none
+  ensures none
+  effects none
+{
+  return match decode_message(&b) {
+    Err(e) => (0, 0),
+    Ok(m) => match invariants_of(&m) {
+      Ok(k) => (k, 1),
+      Err(e2) => (1, 1),
+    },
+  };
+}
+
+fn le_fold(d: &Bytes, n: Int) -> Int
+  intent "ダイジェストの先頭 n バイトを整数にする（ビッグエンディアン）"
+  requires 0 <= n && n <= 7
+  ensures none
+  effects none
+{
+  let mut acc = 0;
+  let mut i = 0;
+  while i < n {
+    acc = acc * 256 + d.get(i).unwrap_or(0);
+    i = i + 1;
+  }
+  return acc;
+}
+
+// 種 7291 から count 件の変異入力を作り、長さ（4 バイト）付きで SHA-256 にかけて、先頭 7 バイトを整数にする。
+fn digest_of(count: Int) -> Int
+  intent "最初の count 件の変異入力のダイジェストを返す"
+  requires 0 <= count
+  ensures none
+  effects none
+{
+  let mut h = Sha256.new();
+  let mut sd = 7291;
+  let mut i = 0;
+  while i < count {
+    let (inp, s) = make_input(sd);
+    sd = s;
+    let mut framed = Bytes.new();
+    framed.push_u32_be(inp.byte_len());
+    framed.extend(&inp);
+    h.update(&framed);
+    i = i + 1;
+  }
+  let d = h.finalize();
+  return le_fold(&d, 7);
+}
+
+pub fn digest128() -> Int
+  intent "最初の 128 通りの変異入力のダイジェスト（SHA-256 の先頭 7 バイト）を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return digest_of(128);
+}
+
+pub fn digest10000() -> Int
+  intent "10,000 件の変異入力のダイジェスト（SHA-256 の先頭 7 バイト）を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return digest_of(10000);
+}
+
+// 種 7291 から count 件を実行する。戻り値は 破れた件数 × 100000 + 復号に成功した件数。
+fn run_count(count: Int) -> Int
+  intent "変異入力を count 件実行して、破れた件数と復号に成功した件数をまとめて返す"
+  requires 0 <= count
+  ensures none
+  effects none
+{
+  let mut sd = 7291;
+  let mut bad = 0;
+  let mut ok = 0;
+  let mut i = 0;
+  while i < count {
+    let (inp, s) = make_input(sd);
+    sd = s;
+    let (b, o) = check_input(&inp);
+    bad = bad + b;
+    ok = ok + o;
+    i = i + 1;
+  }
+  return bad * 100000 + ok;
+}
+
+pub fn run() -> Int
+  intent "10,000 件の変異入力を復号にかけ、不変条件が破れた件数 × 100000 + 復号に成功した件数を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return run_count(10000);
+}
