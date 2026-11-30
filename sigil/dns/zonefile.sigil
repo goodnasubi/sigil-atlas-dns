@@ -1,0 +1,1112 @@
+// ゾーンファイルの取り込みと書き出し（ADR 0073 決定 3・決定 7 第 2 段）。RFC 1035 のマスターファイルの部分集合。
+// 取り込める最大は 4 MiB。受け付ける書き方:
+//   $ORIGIN <名前>、$TTL <秒>（5〜86,400）。$INCLUDE・$GENERATE は持たない。
+//   レコード: [所有者] [TTL] [IN] <種別> <RDATA>。所有者を省くと（行頭が空白なら）直前の所有者。TTL は秒の数字だけ（s・m・h などの単位は持たない）。
+//   名前: `@` は起点、末尾が点なら絶対名、そうでなければ現在の起点（$ORIGIN）に続ける。`\\DDD`（10 進 3 桁）と `\\X` の文字の指定ができる。
+//   コメント `;`、括弧 `( )` による複数行、引用符つき文字列（`\\"`・`\\\\`・`\\DDD` の指定）。
+//   種別: A・AAAA・NS・CNAME・SOA・MX・TXT・SRV・CAA（決定 3 の 9 種）。クラスは IN だけ。
+// 書き出しは、取り込めるのと同じ書き方で、名前はすべて絶対名、TTL とクラスを毎行書く。非 ASCII のバイトは `\\DDD` にする。
+
+module dns.zonefile
+  targets server
+  trust none
+
+use dns.name.validate_wire;
+use dns.types.RData;
+use dns.types.WireError;
+use dns.types.rdata_type;
+use dns.zone.Zone;
+use dns.zone.ZoneError;
+use dns.zone.ZoneKind;
+use dns.zone.zone_add;
+use dns.zone.zone_new;
+use dns.zone.zone_set_default_ttl;
+
+// 取り込みの大きさの上限（4 MiB）。
+pub fn max_import_bytes() -> Int
+  intent "ゾーンファイルの取り込みの上限（バイト）"
+  requires none
+  ensures result == 4194304
+  effects none
+{
+  return 4194304;
+}
+
+struct Tok {
+  text: Bytes,
+  quoted: Bool,
+}
+
+struct Line {
+  no: Int,
+  indented: Bool,
+  toks: List<Tok>,
+}
+
+fn is_digit(c: Int) -> Bool
+  intent "ASCII の数字か"
+  requires none
+  ensures none
+  effects none
+{
+  return c >= 48 && c <= 57;
+}
+
+fn hex_val(c: Int) -> Int
+  intent "16 進の 1 文字を 0〜15 にする。違えば -1"
+  requires none
+  ensures none
+  effects none
+{
+  if c >= 48 && c <= 57 {
+    return c - 48;
+  }
+  if c >= 97 && c <= 102 {
+    return c - 87;
+  }
+  if c >= 65 && c <= 70 {
+    return c - 55;
+  }
+  return 0 - 1;
+}
+
+// 行を 1 つ（括弧で続く行を含めた論理行）読む。戻り値は（行、次の位置、次の物理行の番号）。
+fn read_line(src: &Bytes, start: Int, no: Int) -> Result<(Line, Int, Int), ZoneError>
+  intent "ゾーンファイルの論理行を 1 つ字句に分けて読む"
+  requires 0 <= start
+  ensures none
+  effects none
+{
+  let n = src.byte_len();
+  let mut pos = start;
+  let mut line_no = no;
+  let mut toks = List.new();
+  let mut depth = 0;
+  let mut done = false;
+  let first = src.get(pos).unwrap_or(10);
+  let indented = first == 32 || first == 9;
+  while !done && pos < n {
+    let c = src.get(pos).unwrap_or(10);
+    if c == 10 {
+      pos = pos + 1;
+      line_no = line_no + 1;
+      if depth == 0 {
+        done = true;
+      }
+    } else {
+      if c == 32 || c == 9 || c == 13 {
+        pos = pos + 1;
+      } else {
+        if c == 59 {
+          while pos < n && src.get(pos).unwrap_or(10) != 10 {
+            pos = pos + 1;
+          }
+        } else {
+          if c == 40 {
+            depth = depth + 1;
+            pos = pos + 1;
+          } else {
+            if c == 41 {
+              if depth == 0 {
+                return Err(ZoneError.Syntax(no));
+              }
+              depth = depth - 1;
+              pos = pos + 1;
+            } else {
+              if c == 34 {
+                let (text, next) = read_quoted(&src, pos + 1, no)?;
+                toks.push(Tok { text: text, quoted: true });
+                pos = next;
+              } else {
+                let begin = pos;
+                let mut stop = false;
+                while !stop && pos < n {
+                  let d = src.get(pos).unwrap_or(10);
+                  if d == 92 {
+                    pos = pos + 2;
+                  } else {
+                    if d == 32 || d == 9 || d == 10 || d == 13 || d == 59 || d == 40 || d == 41 || d == 34 {
+                      stop = true;
+                    } else {
+                      pos = pos + 1;
+                    }
+                  }
+                }
+                if pos > n {
+                  return Err(ZoneError.Syntax(no));
+                }
+                let rawtext = src.slice(begin, pos).unwrap_or(Bytes.new());
+                toks.push(Tok { text: rawtext, quoted: false });
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  if depth > 0 {
+    return Err(ZoneError.Syntax(no));
+  }
+  return Ok((Line { no: no, indented: indented, toks: toks }, pos, line_no));
+}
+
+// 引用符の中身を読む（先頭の引用符の次の位置から）。エスケープを解いた文字列と、閉じ引用符の次の位置を返す。
+fn read_quoted(src: &Bytes, start: Int, no: Int) -> Result<(Bytes, Int), ZoneError>
+  intent "引用符つきの文字列を読み、エスケープを解く"
+  requires 0 <= start
+  ensures none
+  effects none
+{
+  let n = src.byte_len();
+  let mut pos = start;
+  let mut out = Bytes.new();
+  let mut closed = false;
+  while !closed {
+    if pos >= n {
+      return Err(ZoneError.Syntax(no));
+    }
+    let c = src.get(pos).unwrap_or(10);
+    if c == 10 {
+      return Err(ZoneError.Syntax(no));
+    }
+    if c == 34 {
+      closed = true;
+      pos = pos + 1;
+    } else {
+      if c == 92 {
+        let (b, next) = read_escape(&src, pos + 1, no)?;
+        out.push(b);
+        pos = next;
+      } else {
+        out.push(c);
+        pos = pos + 1;
+      }
+    }
+  }
+  return Ok((out, pos));
+}
+
+// バックスラッシュの次の位置から、エスケープ 1 つ（`DDD` か 1 文字）を読む。（バイト、次の位置）を返す。
+fn read_escape(src: &Bytes, start: Int, no: Int) -> Result<(Int, Int), ZoneError>
+  intent "エスケープを 1 つ読む"
+  requires 0 <= start
+  ensures none
+  effects none
+{
+  let d0 = src.get(start).ok_or(ZoneError.Syntax(no))?;
+  if is_digit(d0) {
+    let d1 = src.get(start + 1).ok_or(ZoneError.Syntax(no))?;
+    let d2 = src.get(start + 2).ok_or(ZoneError.Syntax(no))?;
+    if !is_digit(d1) || !is_digit(d2) {
+      return Err(ZoneError.Syntax(no));
+    }
+    let v = (d0 - 48) * 100 + (d1 - 48) * 10 + (d2 - 48);
+    if v > 255 {
+      return Err(ZoneError.Syntax(no));
+    }
+    return Ok((v, start + 3));
+  }
+  return Ok((d0, start + 1));
+}
+
+// 引用符のない字句のエスケープを解く。
+fn unescape(rawtext: &Bytes, no: Int) -> Result<Bytes, ZoneError>
+  intent "引用符のない字句のエスケープを解く"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  let mut pos = 0;
+  while pos < rawtext.byte_len() {
+    let c = rawtext.get(pos).unwrap_or(0);
+    if c == 92 {
+      let (b, next) = read_escape(&rawtext, pos + 1, no)?;
+      out.push(b);
+      pos = next;
+    } else {
+      out.push(c);
+      pos = pos + 1;
+    }
+  }
+  return Ok(out);
+}
+
+// 文字列としての字句の中身（引用符つきはそのまま、引用符なしはエスケープを解く）。
+fn tok_bytes(t: &Tok, no: Int) -> Result<Bytes, ZoneError>
+  intent "字句の中身を返す"
+  requires none
+  ensures none
+  effects none
+{
+  if t.quoted {
+    return Ok(t.text.clone());
+  }
+  return unescape(&t.text, no);
+}
+
+// 名前を読む。`@` は origin、末尾が（エスケープされていない）点なら絶対名、そうでなければ origin に続ける。
+fn parse_name(rawtext: &Bytes, origin: &Bytes, no: Int) -> Result<Bytes, ZoneError>
+  intent "ゾーンファイルの名前をワイヤー形式にする"
+  requires none
+  ensures none
+  effects none
+{
+  if rawtext.byte_len() == 1 && rawtext.get(0).unwrap_or(0) == 64 {
+    return Ok(origin.clone());
+  }
+  if rawtext.byte_len() == 1 && rawtext.get(0).unwrap_or(0) == 46 {
+    let mut root = Bytes.new();
+    root.push(0);
+    return Ok(root);
+  }
+  let mut out = Bytes.new();
+  let mut label = Bytes.new();
+  let mut pos = 0;
+  let mut absolute = false;
+  while pos < rawtext.byte_len() {
+    absolute = false;
+    let c = rawtext.get(pos).unwrap_or(0);
+    if c == 92 {
+      let (b, next) = read_escape(&rawtext, pos + 1, no)?;
+      label.push(b);
+      pos = next;
+    } else {
+      if c == 46 {
+        if label.byte_len() == 0 {
+          return Err(ZoneError.Syntax(no));
+        }
+        if label.byte_len() > 63 {
+          return Err(ZoneError.LabelTooLong);
+        }
+        out.push(label.byte_len());
+        out.extend(&label);
+        label = Bytes.new();
+        absolute = true;
+      } else {
+        label.push(c);
+      }
+      pos = pos + 1;
+    }
+  }
+  if label.byte_len() > 0 {
+    if label.byte_len() > 63 {
+      return Err(ZoneError.LabelTooLong);
+    }
+    out.push(label.byte_len());
+    out.extend(&label);
+  }
+  if absolute {
+    out.push(0);
+  } else {
+    out.extend(&origin);
+  }
+  validate_name(&out)?;
+  return Ok(out);
+}
+
+fn validate_name(n: &Bytes) -> Result<Int, ZoneError>
+  intent "名前の検査の失敗をゾーンの失敗にする"
+  requires none
+  ensures none
+  effects none
+{
+  return match validate_wire(&n) {
+    Ok(k) => Ok(k),
+    Err(e) => match e {
+      WireError.NameTooLong => Err(ZoneError.NameTooLong),
+      WireError.LabelTooLong => Err(ZoneError.LabelTooLong),
+      _ => Err(ZoneError.InvalidName),
+    },
+  };
+}
+
+fn upper(b: &Bytes) -> Bytes
+  intent "ASCII の小文字を大文字にした複製を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  let mut i = 0;
+  while i < b.byte_len() {
+    let c = b.get(i).unwrap_or(0);
+    if c >= 97 && c <= 122 {
+      out.push(c - 32);
+    } else {
+      out.push(c);
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn all_digits(b: &Bytes) -> Bool
+  intent "空でなく、すべて ASCII の数字か"
+  requires none
+  ensures none
+  effects none
+{
+  if b.byte_len() == 0 {
+    return false;
+  }
+  let mut ok = true;
+  let mut i = 0;
+  while i < b.byte_len() {
+    if !is_digit(b.get(i).unwrap_or(0)) {
+      ok = false;
+    }
+    i = i + 1;
+  }
+  return ok;
+}
+
+// 0〜max の 10 進の整数（先頭の 0 は許す。桁は 10 桁まで）。
+fn parse_uint(b: &Bytes, max: Int, no: Int) -> Result<Int, ZoneError>
+  intent "10 進の整数を読む。範囲外・数字以外は BadRdata"
+  requires 0 <= max
+  ensures none
+  effects none
+{
+  if !all_digits(&b) || b.byte_len() > 10 {
+    return Err(ZoneError.BadRdata(no));
+  }
+  let mut v = 0;
+  let mut i = 0;
+  while i < b.byte_len() {
+    v = v * 10 + b.get(i).unwrap_or(48) - 48;
+    i = i + 1;
+  }
+  if v > max {
+    return Err(ZoneError.BadRdata(no));
+  }
+  return Ok(v);
+}
+
+fn parse_ipv4(b: &Bytes, no: Int) -> Result<Int, ZoneError>
+  intent "ドット区切りの IPv4 アドレスを 32 ビットの整数にする"
+  requires none
+  ensures none
+  effects none
+{
+  let mut acc = 0;
+  let mut parts = 0;
+  let mut cur = Bytes.new();
+  let mut i = 0;
+  while i <= b.byte_len() {
+    let c = match i < b.byte_len() {
+      true => b.get(i).unwrap_or(46),
+      false => 46,
+    };
+    if c == 46 {
+      let v = parse_uint(&cur, 255, no)?;
+      acc = acc * 256 + v;
+      parts = parts + 1;
+      cur = Bytes.new();
+    } else {
+      cur.push(c);
+    }
+    i = i + 1;
+  }
+  if parts != 4 {
+    return Err(ZoneError.BadRdata(no));
+  }
+  return Ok(acc);
+}
+
+fn push_group(out: &mut Bytes, g: Int)
+  intent "16 ビットの組を 2 バイトで足す"
+  requires 0 <= g && g <= 65535
+  ensures none
+  effects none
+{
+  out.push_u16_be(g);
+}
+
+// IPv6 の 16 進表記（`::` の省略あり。IPv4 を埋め込む形は持たない）を 16 バイトにする。
+fn parse_ipv6(b: &Bytes, no: Int) -> Result<Bytes, ZoneError>
+  intent "IPv6 アドレスの文字列を 16 バイトにする"
+  requires none
+  ensures none
+  effects none
+{
+  let n = b.byte_len();
+  let mut groups = List.new();
+  let mut gap = 0 - 1;
+  let mut i = 0;
+  if n >= 2 && b.get(0).unwrap_or(0) == 58 && b.get(1).unwrap_or(0) == 58 {
+    gap = 0;
+    i = 2;
+  }
+  while i < n {
+    let mut digits = 0;
+    let mut v = 0;
+    while i < n && hex_val(b.get(i).unwrap_or(0)) >= 0 {
+      v = v * 16 + hex_val(b.get(i).unwrap_or(0));
+      digits = digits + 1;
+      i = i + 1;
+    }
+    if digits == 0 || digits > 4 {
+      return Err(ZoneError.BadRdata(no));
+    }
+    groups.push(v);
+    if i < n {
+      if b.get(i).unwrap_or(0) != 58 {
+        return Err(ZoneError.BadRdata(no));
+      }
+      i = i + 1;
+      if i < n && b.get(i).unwrap_or(0) == 58 {
+        if gap >= 0 {
+          return Err(ZoneError.BadRdata(no));
+        }
+        gap = groups.len();
+        i = i + 1;
+      } else {
+        if i == n {
+          return Err(ZoneError.BadRdata(no));
+        }
+      }
+    }
+  }
+  let total = groups.len();
+  if gap < 0 && total != 8 {
+    return Err(ZoneError.BadRdata(no));
+  }
+  if gap >= 0 && total > 7 {
+    return Err(ZoneError.BadRdata(no));
+  }
+  let mut out = Bytes.new();
+  let mut k = 0;
+  while k < total {
+    if k == gap {
+      let mut z = 0;
+      while z < 8 - total {
+        push_group(&mut out, 0);
+        z = z + 1;
+      }
+    }
+    match groups.get(k) {
+      Some(g) => {
+        push_group(&mut out, g);
+      }
+      None => {}
+    }
+    k = k + 1;
+  }
+  if gap == total {
+    let mut z2 = 0;
+    while z2 < 8 - total {
+      push_group(&mut out, 0);
+      z2 = z2 + 1;
+    }
+  }
+  return Ok(out);
+}
+
+// i 番目の字句の中身（エスケープを解いたもの）。なければ BadRdata。
+fn str_at(toks: &List<Tok>, i: Int, no: Int) -> Result<Bytes, ZoneError>
+  intent "i 番目の字句の中身を返す"
+  requires 0 <= i
+  ensures none
+  effects none
+{
+  let mut out = Err(ZoneError.BadRdata(no));
+  match toks.get(i) {
+    Some(t) => {
+      out = tok_bytes(&t, no);
+    }
+    None => {}
+  }
+  return out;
+}
+
+// i 番目の字句（引用符なしの生の綴り）。引用符つき・なければ BadRdata。
+fn bare_at(toks: &List<Tok>, i: Int, no: Int) -> Result<Bytes, ZoneError>
+  intent "i 番目の字句の生の綴りを返す（引用符つきは不可）"
+  requires 0 <= i
+  ensures none
+  effects none
+{
+  let mut out = Err(ZoneError.BadRdata(no));
+  match toks.get(i) {
+    Some(t) => {
+      if !t.quoted {
+        out = Ok(t.text.clone());
+      }
+    }
+    None => {}
+  }
+  return out;
+}
+
+fn name_at(toks: &List<Tok>, i: Int, origin: &Bytes, no: Int) -> Result<Bytes, ZoneError>
+  intent "i 番目の字句を名前として読む"
+  requires 0 <= i
+  ensures none
+  effects none
+{
+  let t = bare_at(&toks, i, no)?;
+  return parse_name(&t, &origin, no);
+}
+
+fn uint_at(toks: &List<Tok>, i: Int, max: Int, no: Int) -> Result<Int, ZoneError>
+  intent "i 番目の字句を整数として読む"
+  requires 0 <= i && 0 <= max
+  ensures none
+  effects none
+{
+  let t = bare_at(&toks, i, no)?;
+  return parse_uint(&t, max, no);
+}
+
+// 種別の名前から番号。決定 3 の 9 種だけ。なければ -1。
+fn type_number(name: &Bytes) -> Int
+  intent "種別の名前（大文字・小文字を区別しない）を番号にする。9 種以外は -1"
+  requires none
+  ensures none
+  effects none
+{
+  let u = upper(&name);
+  if u == "A".as_bytes() {
+    return 1;
+  }
+  if u == "NS".as_bytes() {
+    return 2;
+  }
+  if u == "CNAME".as_bytes() {
+    return 5;
+  }
+  if u == "SOA".as_bytes() {
+    return 6;
+  }
+  if u == "MX".as_bytes() {
+    return 15;
+  }
+  if u == "TXT".as_bytes() {
+    return 16;
+  }
+  if u == "AAAA".as_bytes() {
+    return 28;
+  }
+  if u == "SRV".as_bytes() {
+    return 33;
+  }
+  if u == "CAA".as_bytes() {
+    return 257;
+  }
+  return 0 - 1;
+}
+
+// RDATA を読む。toks の start 番目から最後までが RDATA の字句。過不足は BadRdata。
+fn parse_rdata(rtype: Int, toks: &List<Tok>, start: Int, origin: &Bytes, no: Int) -> Result<RData, ZoneError>
+  intent "RDATA の字句を種別に従って読む"
+  requires 0 <= start
+  ensures none
+  effects none
+{
+  let count = toks.len() - start;
+  if rtype == 1 {
+    if count != 1 {
+      return Err(ZoneError.BadRdata(no));
+    }
+    let t = bare_at(&toks, start, no)?;
+    return Ok(RData.A(parse_ipv4(&t, no)?));
+  }
+  if rtype == 28 {
+    if count != 1 {
+      return Err(ZoneError.BadRdata(no));
+    }
+    let t = bare_at(&toks, start, no)?;
+    return Ok(RData.Aaaa(parse_ipv6(&t, no)?));
+  }
+  if rtype == 2 || rtype == 5 {
+    if count != 1 {
+      return Err(ZoneError.BadRdata(no));
+    }
+    let n = name_at(&toks, start, &origin, no)?;
+    if rtype == 2 {
+      return Ok(RData.Ns(n));
+    }
+    return Ok(RData.Cname(n));
+  }
+  if rtype == 6 {
+    if count != 7 {
+      return Err(ZoneError.BadRdata(no));
+    }
+    let m = name_at(&toks, start, &origin, no)?;
+    let r = name_at(&toks, start + 1, &origin, no)?;
+    let serial = uint_at(&toks, start + 2, 4294967295, no)?;
+    let refresh = uint_at(&toks, start + 3, 4294967295, no)?;
+    let retry = uint_at(&toks, start + 4, 4294967295, no)?;
+    let expire = uint_at(&toks, start + 5, 4294967295, no)?;
+    let minimum = uint_at(&toks, start + 6, 4294967295, no)?;
+    return Ok(RData.Soa(m, r, serial, refresh, retry, expire, minimum));
+  }
+  if rtype == 15 {
+    if count != 2 {
+      return Err(ZoneError.BadRdata(no));
+    }
+    let pref = uint_at(&toks, start, 65535, no)?;
+    let n = name_at(&toks, start + 1, &origin, no)?;
+    return Ok(RData.Mx(pref, n));
+  }
+  if rtype == 16 {
+    if count < 1 {
+      return Err(ZoneError.BadRdata(no));
+    }
+    let mut strings = List.new();
+    let mut k = start;
+    while k < toks.len() {
+      let s = str_at(&toks, k, no)?;
+      if s.byte_len() > 255 {
+        return Err(ZoneError.BadRdata(no));
+      }
+      strings.push(s);
+      k = k + 1;
+    }
+    return Ok(RData.Txt(strings));
+  }
+  if rtype == 33 {
+    if count != 4 {
+      return Err(ZoneError.BadRdata(no));
+    }
+    let prio = uint_at(&toks, start, 65535, no)?;
+    let weight = uint_at(&toks, start + 1, 65535, no)?;
+    let port = uint_at(&toks, start + 2, 65535, no)?;
+    let n = name_at(&toks, start + 3, &origin, no)?;
+    return Ok(RData.Srv(prio, weight, port, n));
+  }
+  if count != 3 {
+    return Err(ZoneError.BadRdata(no));
+  }
+  let flags = uint_at(&toks, start, 255, no)?;
+  let tag = bare_at(&toks, start + 1, no)?;
+  let value = str_at(&toks, start + 2, no)?;
+  return Ok(RData.Caa(flags, tag, value));
+}
+
+// レコードの行を 1 つ読んで足す。戻り値は足したレコードの数（重複なら 0）。
+fn add_line(z: &mut Zone, line: &Line, origin: &Bytes, last_owner: &mut Bytes) -> Result<Int, ZoneError>
+  intent "ゾーンファイルのレコードの行を読み、ゾーンに足す"
+  requires none
+  ensures none
+  effects none
+{
+  let no = line.no;
+  let mut i = 0;
+  let mut owner = Bytes.new();
+  if line.indented {
+    if last_owner.byte_len() == 0 {
+      return Err(ZoneError.Syntax(no));
+    }
+    owner = last_owner.clone();
+  } else {
+    let t = bare_at(&line.toks, 0, no).map_err(|e| ZoneError.Syntax(no))?;
+    owner = parse_name(&t, &origin, no)?;
+    last_owner = owner.clone();
+    i = 1;
+  }
+  let mut ttl = 0 - 1;
+  let mut scanning = true;
+  while scanning && i < line.toks.len() {
+    let mut text = Bytes.new();
+    let mut quoted = true;
+    match line.toks.get(i) {
+      Some(t) => {
+        text = t.text.clone();
+        quoted = t.quoted;
+      }
+      None => {}
+    }
+    if quoted {
+      scanning = false;
+    } else {
+      if all_digits(&text) && ttl < 0 {
+        ttl = parse_uint(&text, 2147483647, no).map_err(|e| ZoneError.BadTtl)?;
+        i = i + 1;
+      } else {
+        let u = upper(&text);
+        if u == "IN".as_bytes() {
+          i = i + 1;
+        } else {
+          if u == "CH".as_bytes() || u == "HS".as_bytes() || u == "CS".as_bytes() || u == "ANY".as_bytes() || u == "NONE".as_bytes() {
+            return Err(ZoneError.BadClass(no));
+          }
+          scanning = false;
+        }
+      }
+    }
+  }
+  let type_text = bare_at(&line.toks, i, no).map_err(|e| ZoneError.Syntax(no))?;
+  let rtype = type_number(&type_text);
+  if rtype < 0 {
+    return Err(ZoneError.BadRdata(no));
+  }
+  let rdata = parse_rdata(rtype, &line.toks, i + 1, &origin, no)?;
+  if ttl < 0 {
+    ttl = z.default_ttl;
+  }
+  return zone_add(&mut z, &owner, ttl, rdata);
+}
+
+// ゾーンファイルを読んでゾーンを作る。origin はゾーンの起点、kind は種別、ttl は既定の TTL（None なら種別の既定。5〜86,400。$TTL で変えられる）。
+// 起点の SOA・NS の有無はここでは検査しない（ストアに足すときに検査する）。失敗は ZoneError（構文・RDATA・クラスは行番号つき）。
+pub fn import_zone(text: &String, origin: &Bytes, kind: ZoneKind, ttl: Option<Int>) -> Result<Zone, ZoneError>
+  intent "ゾーンファイル（4 MiB 以下）を読んでゾーンを作る"
+  requires none
+  ensures none
+  effects none
+{
+  if text.byte_len() > 4194304 {
+    return Err(ZoneError.TooLarge);
+  }
+  let src = text.as_bytes();
+  let mut z = zone_new(origin.clone(), kind, ttl)?;
+  let mut cur_origin = origin.clone();
+  let mut last_owner = Bytes.new();
+  let mut pos = 0;
+  let mut line_no = 1;
+  while pos < src.byte_len() {
+    let (line, next, next_no) = read_line(&src, pos, line_no)?;
+    pos = next;
+    line_no = next_no;
+    if line.toks.len() > 0 {
+      let first = bare_at(&line.toks, 0, line.no).unwrap_or(Bytes.new());
+      if !line.indented && first.byte_len() > 0 && first.get(0).unwrap_or(0) == 36 {
+        let directive = upper(&first);
+        if directive == "$ORIGIN".as_bytes() {
+          if line.toks.len() != 2 {
+            return Err(ZoneError.Syntax(line.no));
+          }
+          let t = bare_at(&line.toks, 1, line.no).map_err(|e| ZoneError.Syntax(line.no))?;
+          cur_origin = parse_name(&t, &cur_origin, line.no)?;
+        } else {
+          if directive == "$TTL".as_bytes() {
+            if line.toks.len() != 2 {
+              return Err(ZoneError.Syntax(line.no));
+            }
+            let t = bare_at(&line.toks, 1, line.no).map_err(|e| ZoneError.Syntax(line.no))?;
+            let v = parse_uint(&t, 2147483647, line.no).map_err(|e| ZoneError.BadTtl)?;
+            zone_set_default_ttl(&mut z, v)?;
+          } else {
+            return Err(ZoneError.Syntax(line.no));
+          }
+        }
+      } else {
+        add_line(&mut z, &line, &cur_origin, &mut last_owner)?;
+      }
+    }
+  }
+  return Ok(z);
+}
+
+// ここから書き出し。
+
+fn push_text(out: &mut Bytes, s: &String)
+  intent "文字列（ASCII）を足す"
+  requires none
+  ensures none
+  effects none
+{
+  out.extend(&s.as_bytes());
+}
+
+fn push_int(out: &mut Bytes, v: Int)
+  intent "0 以上の整数を 10 進で足す"
+  requires 0 <= v
+  ensures none
+  effects none
+{
+  if v == 0 {
+    out.push(48);
+    return;
+  }
+  let mut digits = Bytes.new();
+  let mut rest = v;
+  while rest > 0 {
+    digits.push(48 + rest % 10);
+    rest = rest / 10;
+  }
+  let mut i = digits.byte_len();
+  while i > 0 {
+    i = i - 1;
+    out.push(digits.get(i).unwrap_or(48));
+  }
+}
+
+fn push_hex(out: &mut Bytes, v: Int)
+  intent "0〜65535 を小文字の 16 進（先頭の 0 なし）で足す"
+  requires 0 <= v && v <= 65535
+  ensures none
+  effects none
+{
+  if v == 0 {
+    out.push(48);
+    return;
+  }
+  let mut digits = Bytes.new();
+  let mut rest = v;
+  while rest > 0 {
+    let d = rest % 16;
+    if d < 10 {
+      digits.push(48 + d);
+    } else {
+      digits.push(87 + d);
+    }
+    rest = rest / 16;
+  }
+  let mut i = digits.byte_len();
+  while i > 0 {
+    i = i - 1;
+    out.push(digits.get(i).unwrap_or(48));
+  }
+}
+
+// `\DDD` の形で足す。
+fn push_escaped(out: &mut Bytes, c: Int)
+  intent "バイトを \\DDD（10 進 3 桁）で足す"
+  requires 0 <= c && c <= 255
+  ensures none
+  effects none
+{
+  out.push(92);
+  out.push(48 + c / 100);
+  out.push(48 + c / 10 % 10);
+  out.push(48 + c % 10);
+}
+
+fn name_char_ok(c: Int) -> Bool
+  intent "名前のラベルの中で、そのまま書いてよい文字か"
+  requires none
+  ensures none
+  effects none
+{
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 || c == 42 || c == 47;
+}
+
+// ワイヤー形式の名前を、絶対名の表記（末尾が点）で足す。ルートは ".".
+fn push_name(out: &mut Bytes, name: &Bytes)
+  intent "名前を絶対名の表記で足す"
+  requires none
+  ensures none
+  effects none
+{
+  if name.byte_len() <= 1 {
+    out.push(46);
+    return;
+  }
+  let mut pos = 0;
+  while pos < name.byte_len() && name.get(pos).unwrap_or(0) != 0 {
+    let len = name.get(pos).unwrap_or(0);
+    let mut k = 0;
+    while k < len {
+      let c = name.get(pos + 1 + k).unwrap_or(0);
+      if name_char_ok(c) {
+        out.push(c);
+      } else {
+        push_escaped(&mut out, c);
+      }
+      k = k + 1;
+    }
+    out.push(46);
+    pos = pos + 1 + len;
+  }
+}
+
+// 引用符つきの文字列として足す。
+fn push_quoted(out: &mut Bytes, b: &Bytes)
+  intent "文字列を引用符つきで足す。引用符・バックスラッシュ・制御文字はエスケープする。128 以上のバイトは、全体が有効な UTF-8 ならそのまま、そうでなければエスケープする"
+  requires none
+  ensures none
+  effects none
+{
+  // 有効な UTF-8 の文字列は、取り込みもそのまま読める。エスケープ（1 バイトが 4 バイト）で大きくなるのを避け、取り込みの上限（4 MiB）に収まりやすくする。
+  let raw_high = b.to_string_utf8().is_ok();
+  out.push(34);
+  let mut i = 0;
+  while i < b.byte_len() {
+    let c = b.get(i).unwrap_or(0);
+    if c == 34 || c == 92 || c < 32 || c == 127 || (c > 127 && !raw_high) {
+      push_escaped(&mut out, c);
+    } else {
+      out.push(c);
+    }
+    i = i + 1;
+  }
+  out.push(34);
+}
+
+fn push_ipv4(out: &mut Bytes, v: Int)
+  intent "32 ビットの整数をドット区切りで足す"
+  requires 0 <= v && v <= 4294967295
+  ensures none
+  effects none
+{
+  push_int(&mut out, v / 16777216 % 256);
+  out.push(46);
+  push_int(&mut out, v / 65536 % 256);
+  out.push(46);
+  push_int(&mut out, v / 256 % 256);
+  out.push(46);
+  push_int(&mut out, v % 256);
+}
+
+// 16 バイトを、省略しない 8 組の 16 進で足す。
+fn push_ipv6(out: &mut Bytes, a: &Bytes)
+  intent "IPv6 アドレスを省略しない 16 進で足す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut k = 0;
+  while k < 8 {
+    if k > 0 {
+      out.push(58);
+    }
+    let hi = a.get(k * 2).unwrap_or(0);
+    let lo = a.get(k * 2 + 1).unwrap_or(0);
+    push_hex(&mut out, hi * 256 + lo);
+    k = k + 1;
+  }
+}
+
+fn push_rdata(out: &mut Bytes, rd: &RData)
+  intent "RDATA を表記で足す"
+  requires none
+  ensures none
+  effects none
+{
+  match rd {
+    RData.A(a) => {
+      push_ipv4(&mut out, a);
+    }
+    RData.Aaaa(a) => {
+      push_ipv6(&mut out, &a);
+    }
+    RData.Ns(n) => {
+      push_name(&mut out, &n);
+    }
+    RData.Cname(n) => {
+      push_name(&mut out, &n);
+    }
+    RData.Soa(m, r, serial, refresh, retry, expire, minimum) => {
+      push_name(&mut out, &m);
+      out.push(32);
+      push_name(&mut out, &r);
+      out.push(32);
+      push_int(&mut out, serial);
+      out.push(32);
+      push_int(&mut out, refresh);
+      out.push(32);
+      push_int(&mut out, retry);
+      out.push(32);
+      push_int(&mut out, expire);
+      out.push(32);
+      push_int(&mut out, minimum);
+    }
+    RData.Mx(pref, n) => {
+      push_int(&mut out, pref);
+      out.push(32);
+      push_name(&mut out, &n);
+    }
+    RData.Txt(strings) => {
+      let mut k = 0;
+      while k < strings.len() {
+        if k > 0 {
+          out.push(32);
+        }
+        match strings.get(k) {
+          Some(s) => {
+            push_quoted(&mut out, &s);
+          }
+          None => {}
+        }
+        k = k + 1;
+      }
+    }
+    RData.Srv(prio, weight, port, n) => {
+      push_int(&mut out, prio);
+      out.push(32);
+      push_int(&mut out, weight);
+      out.push(32);
+      push_int(&mut out, port);
+      out.push(32);
+      push_name(&mut out, &n);
+    }
+    RData.Caa(flags, tag, value) => {
+      push_int(&mut out, flags);
+      out.push(32);
+      out.extend(&tag);
+      out.push(32);
+      push_quoted(&mut out, &value);
+    }
+    RData.Opaque(t, d) => {}
+  }
+}
+
+fn type_name(t: Int) -> String
+  intent "種別番号から名前を返す（9 種以外は空）"
+  requires none
+  ensures none
+  effects none
+{
+  return match t {
+    1 => "A",
+    2 => "NS",
+    5 => "CNAME",
+    6 => "SOA",
+    15 => "MX",
+    16 => "TXT",
+    28 => "AAAA",
+    33 => "SRV",
+    257 => "CAA",
+    _ => "",
+  };
+}
+
+// ゾーンをゾーンファイルの文字列にする。取り込める書き方で、名前はすべて絶対名、TTL とクラスは毎行書く。
+// 書き出しが 4 MiB（取り込みの上限）を超えるときは TooLarge。書き出せたものは、必ず取り込み直せる大きさに収まる。
+pub fn export_zone(z: &Zone) -> Result<String, ZoneError>
+  intent "ゾーンをゾーンファイルの文字列にする。4 MiB を超えるなら TooLarge"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  push_text(&mut out, &"$ORIGIN ");
+  push_name(&mut out, &z.origin);
+  out.push(10);
+  push_text(&mut out, &"$TTL ");
+  push_int(&mut out, z.default_ttl);
+  out.push(10);
+  let mut i = 0;
+  while i < z.nodes.len() && out.byte_len() <= 4194304 {
+    match z.nodes.get(i) {
+      Some(n) => {
+        let mut k = 0;
+        while k < n.rrs.len() && out.byte_len() <= 4194304 {
+          match n.rrs.get(k) {
+            Some(r) => {
+              push_name(&mut out, &n.name);
+              out.push(32);
+              push_int(&mut out, r.ttl);
+              push_text(&mut out, &" IN ");
+              push_text(&mut out, &type_name(rdata_type(&r.rdata)));
+              out.push(32);
+              push_rdata(&mut out, &r.rdata);
+              out.push(10);
+            }
+            None => {}
+          }
+          k = k + 1;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  if out.byte_len() > 4194304 {
+    return Err(ZoneError.TooLarge);
+  }
+  return out.to_string_utf8().map_err(|e| ZoneError.BadValue);
+}

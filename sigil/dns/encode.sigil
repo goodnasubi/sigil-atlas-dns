@@ -390,3 +390,17 @@ pub fn encode_message(m: &Message, compress: Bool) -> Result<Bytes, WireError>
   }
   return Ok(out);
 }
+
+// RDATA だけを非圧縮で符号化する（ゾーンの重複検出などに使う）。
+pub fn rdata_bytes(rd: &RData) -> Result<Bytes, WireError>
+  intent "RDATA を非圧縮のワイヤー形式にする"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  let mut names = List.new();
+  let mut offs = List.new();
+  write_rdata(&mut out, &rd, false, &mut names, &mut offs)?;
+  return Ok(out);
+}

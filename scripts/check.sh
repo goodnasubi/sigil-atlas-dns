@@ -61,13 +61,27 @@ expect_eq() { # $1=名前 $2=実際 $3=期待
 EXP128=$(tr -d '[:space:]' < tests/expected/fuzz_digest128.txt)
 EXP10000=$(tr -d '[:space:]' < tests/expected/fuzz_digest10000.txt)
 EXPRUN=$(tr -d '[:space:]' < tests/expected/fuzz_run.txt)
+EXPZDIGEST=$(tr -d '[:space:]' < tests/expected/zonefuzz_digest.txt)
+EXPZRUN=$(tr -d '[:space:]' < tests/expected/zonefuzz_run.txt)
 
-expect_eq "往復試験（評価器）" "$(run_eval dnstest/roundtrip.sigil run)" 0
-expect_eq "拒否試験（評価器）" "$(run_eval dnstest/reject.sigil run)" 0
-expect_eq "ファジング 128 件のダイジェスト（評価器）" "$(run_eval dnstest/fuzz.sigil digest128)" "$EXP128"
-expect_eq "ファジング 10,000 件のダイジェスト（評価器）" "$(run_eval dnstest/fuzz.sigil digest10000)" "$EXP10000"
-# run の値は「破れた件数 × 100000 + 復号に成功した件数」。期待値は破れた件数 0。
-expect_eq "ファジング 10,000 件の実行（評価器）" "$(run_eval dnstest/fuzz.sigil run)" "$EXPRUN"
+# 試験の一覧: 「名前|ファイル|関数|期待値」。0 は全部通ったことを表す。
+# ファジングの run の値は「破れた件数 × 100000 + 復号（取り込み）に成功した件数」で、期待値は破れた件数 0 の場合の件数。
+TESTS=(
+  "往復試験|dnstest/roundtrip.sigil|run|0"
+  "拒否試験|dnstest/reject.sigil|run|0"
+  "権威応答の表|dnstest/authority.sigil|run|0"
+  "ゾーンモデル・ゾーンファイル・上限|dnstest/zonetest.sigil|run|0"
+  "メッセージのファジング 128 件のダイジェスト|dnstest/fuzz.sigil|digest128|$EXP128"
+  "メッセージのファジング 10,000 件のダイジェスト|dnstest/fuzz.sigil|digest10000|$EXP10000"
+  "メッセージのファジング 10,000 件の実行|dnstest/fuzz.sigil|run|$EXPRUN"
+  "ゾーンファイルの変異 128 件のダイジェスト|dnstest/zonefuzz.sigil|digest|$EXPZDIGEST"
+  "ゾーンファイルの変異 2,000 件の実行|dnstest/zonefuzz.sigil|run|$EXPZRUN"
+)
+
+for t in "${TESTS[@]}"; do
+  IFS='|' read -r label file fn want <<< "$t"
+  expect_eq "$label（評価器）" "$(run_eval "$file" "$fn")" "$want"
+done
 
 # ネイティブ出力（Linux x86-64 で cc がある場合）。評価器と同じ結果になること。
 NATIVE=${CHECK_NATIVE:-auto}
@@ -81,11 +95,10 @@ if [[ "$NATIVE" == "1" ]]; then
     out=$(timeout 600 "$exe" 2>&1) || fail "$1 $2（ネイティブ）が異常終了またはタイムアウト: $out"
     echo "$out"
   }
-  expect_eq "往復試験（ネイティブ）" "$(run_native dnstest/roundtrip.sigil run)" 0
-  expect_eq "拒否試験（ネイティブ）" "$(run_native dnstest/reject.sigil run)" 0
-  expect_eq "ファジング 128 件のダイジェスト（ネイティブ）" "$(run_native dnstest/fuzz.sigil digest128)" "$EXP128"
-  expect_eq "ファジング 10,000 件のダイジェスト（ネイティブ）" "$(run_native dnstest/fuzz.sigil digest10000)" "$EXP10000"
-  expect_eq "ファジング 10,000 件の実行（ネイティブ）" "$(run_native dnstest/fuzz.sigil run)" "$EXPRUN"
+  for t in "${TESTS[@]}"; do
+    IFS='|' read -r label file fn want <<< "$t"
+    expect_eq "$label（ネイティブ）" "$(run_native "$file" "$fn")" "$want"
+  done
 else
   echo "note: ネイティブ出力の試験は省略した（Linux x86-64 と cc が要る）" >&2
 fi
