@@ -820,6 +820,33 @@ fn encode_cases() -> Int
   if r != 0 {
     return r;
   }
+  // OPT は Message.edns で表す。不透明な RDATA（種別 41）や、型付きの変種を持つ種別の不透明な RDATA は拒否する。
+  r = expect_enc(726, msg_with_rdata(RData.Opaque(41, Bytes.new())), false, 13);
+  if r != 0 {
+    return r;
+  }
+  let mut ad = List.new();
+  ad.push(new_record(name(&"."), 4096, 0, RData.Opaque(41, Bytes.new())));
+  let with_both = new_message(new_header(1, 0), List.new(), List.new(), List.new(), ad, Some(new_edns(1232, 0, 0, 0, Bytes.new())));
+  r = expect_enc(727, with_both, true, 13);
+  if r != 0 {
+    return r;
+  }
+  r = expect_enc(728, msg_with_rdata(RData.Opaque(1, hex(&"c0 00 02 01"))), false, 16);
+  if r != 0 {
+    return r;
+  }
+  r = expect_enc(729, msg_with_rdata(RData.Opaque(257, hex(&"00 00"))), false, 16);
+  if r != 0 {
+    return r;
+  }
+  r = match encode_message(&msg_with_rdata(RData.Opaque(99, Bytes.new())), false) {
+    Ok(w) => 0,
+    Err(e) => 730,
+  };
+  if r != 0 {
+    return r;
+  }
   // メッセージ全体が 65,535 バイトを超える。RDATA 65,535 バイトのレコード 1 つでもヘッダーなどで超える。
   r = expect_enc(724, msg_with_rdata(RData.Opaque(99, rep(1, 65535))), false, 17);
   if r != 0 {

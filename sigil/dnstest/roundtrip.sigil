@@ -261,6 +261,70 @@ fn large_offsets() -> Int
   };
 }
 
+// 名前 "a." を n 個並べた名前（a.a.a. …、n >= 1）。
+fn a_name(n: Int) -> Bytes
+  intent "ラベル a を n 個並べた名前を作る"
+  requires 1 <= n
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  let mut i = 0;
+  while i < n {
+    b.push(1);
+    b.push(97);
+    i = i + 1;
+  }
+  b.push(0);
+  return b;
+}
+
+// 末尾が共通の名前を、短い方から順に質問へ並べる。圧縮の連鎖が深くなりすぎない（復号の上限 16 回に収まる）こと。
+fn deep_chain_inner(count: Int) -> Result<Int, WireError>
+  intent "ラベルを 1 つずつ足した名前を count 個並べて、圧縮で往復できることを確かめる"
+  requires 1 <= count
+  ensures none
+  effects none
+{
+  let mut qs = List.new();
+  let mut i = 1;
+  while i <= count {
+    qs.push(new_question(a_name(i), 1, 1));
+    i = i + 1;
+  }
+  let m = new_message(new_header(1, 0), qs, List.new(), List.new(), List.new(), None);
+  let plain = encode_message(&m, false)?;
+  let packed = encode_message(&m, true)?;
+  if packed.byte_len() >= plain.byte_len() {
+    return Ok(1);
+  }
+  let back = decode_message(&packed)?;
+  if encode_message(&back, false)? != plain {
+    return Ok(2);
+  }
+  return Ok(0);
+}
+
+fn deep_chain() -> Int
+  intent "深い連鎖の試験。0 なら成功"
+  requires none
+  ensures none
+  effects none
+{
+  let mut n = 1;
+  while n <= 60 {
+    let r = match deep_chain_inner(n) {
+      Ok(k) => k,
+      Err(e) => 99,
+    };
+    if r != 0 && n > 1 {
+      return n * 100 + r;
+    }
+    n = n + 1;
+  }
+  return 0;
+}
+
 pub fn run() -> Int
   intent "往復試験をすべて実行し、0 か最初に落ちた番号を返す"
   requires none
@@ -333,6 +397,10 @@ pub fn run() -> Int
   let l = large_offsets();
   if l != 0 {
     return 1600 + l;
+  }
+  let d = deep_chain();
+  if d != 0 {
+    return 100000 + d;
   }
   return 0;
 }

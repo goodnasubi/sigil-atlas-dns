@@ -92,6 +92,8 @@ fn slice_of(b: &Bytes, start: Int, end: Int) -> Result<Bytes, WireError>
 }
 
 // 圧縮の表から、suffix に一致する宛先を探す。なければ -1。
+// 表の位置の値は「オフセット × 32 + 深さ」。深さは、その位置から名前を読むときにたどるポインタの数。
+// 復号は連鎖を 16 回までしかたどらないので、ポインタを 1 つ足しても 16 回を超えない（深さ 15 以下）宛先だけを使う。
 fn find_suffix(names: &List<Bytes>, offs: &List<Int>, suffix: &Bytes) -> Result<Int, WireError>
   intent "圧縮の表から名前の末尾に一致する位置を探す"
   requires none
@@ -106,7 +108,9 @@ fn find_suffix(names: &List<Bytes>, offs: &List<Int>, suffix: &Bytes) -> Result<
         if cand == suffix {
           match offs.get(k) {
             Some(o) => {
-              found = o;
+              if o % 32 <= 15 {
+                found = o;
+              }
             }
             None => {}
           }
@@ -142,19 +146,25 @@ fn write_name(out: &mut Bytes, name: &Bytes, compress: Bool, names: &mut List<By
     }
   }
   // 位置 0 から i の手前までのラベルを書き、その各境界の末尾を表に足す。
+  // ポインタで終わる場合、足す末尾の深さは宛先の深さ + 1。ラベルだけで終わる場合は 0。
   let head = slice_of(&name, 0, i)?;
   out.extend(&head);
+  let depth = match target >= 0 {
+    true => target % 32 + 1,
+    false => 0,
+  };
   let mut j = 0;
   while j < i {
     if base + j < 16384 {
       names.push(slice_of(&name, j, total)?);
-      offs.push(base + j);
+      offs.push((base + j) * 32 + depth);
     }
     j = j + 1 + name.get(j).unwrap_or(0);
   }
   if target >= 0 {
-    out.push(192 + target / 256);
-    out.push(target % 256);
+    let at = target / 32;
+    out.push(192 + at / 256);
+    out.push(at % 256);
   } else {
     out.push(0);
   }
@@ -185,6 +195,16 @@ fn write_txt(out: &mut Bytes, strings: &List<Bytes>) -> Result<Int, WireError>
     k = k + 1;
   }
   return Ok(strings.len());
+}
+
+// 型付きの変種で表す種別（決定 3 の 9 種）か。
+fn is_typed(t: Int) -> Bool
+  intent "型付きの変種を持つ種別か"
+  requires none
+  ensures none
+  effects none
+{
+  return t == 1 || t == 2 || t == 5 || t == 6 || t == 15 || t == 16 || t == 28 || t == 33 || t == 257;
 }
 
 fn write_rdata(out: &mut Bytes, rd: &RData, compress: Bool, names: &mut List<Bytes>, offs: &mut List<Int>) -> Result<Int, WireError>
@@ -241,6 +261,13 @@ fn write_rdata(out: &mut Bytes, rd: &RData, compress: Bool, names: &mut List<Byt
       out.extend(&value);
     }
     RData.Opaque(t, d) => {
+      // OPT は Message.edns で表す。決定 3 の 9 種は型付きの変種で表す（不透明では往復できない）。
+      if t == 41 {
+        return Err(WireError.BadOptPosition);
+      }
+      if is_typed(t) {
+        return Err(WireError.ValueOutOfRange);
+      }
       out.extend(&d);
     }
   }
