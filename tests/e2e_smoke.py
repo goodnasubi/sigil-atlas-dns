@@ -179,7 +179,13 @@ def dense_import(atlas, operator):
     # 所有者の承認前の CI 用暫定値。HTTP は本文送信を含み、DNS は 1 問い合わせごとに測る。
     import_seconds = 100
     dns_seconds = 5
+    path = "/api/v1/zones/dense.example.org"
     body = dense_zone()
+    old_address = socket.inet_aton("192.0.2.20")
+    new_address = socket.inet_aton("192.0.2.10")
+    previous = with_origin(SMOKE_ZONE, "dense.example.org").replace("192.0.2.10", "192.0.2.20")
+    expect(call(atlas.admin_port, "PUT", path, operator, previous)[0] == 201,
+           "置き換え対象の既存ゾーンを作成できる")
     sent = Event()
     done = Event()
 
@@ -187,7 +193,7 @@ def dense_import(atlas, operator):
         conn = http.client.HTTPConnection("127.0.0.1", atlas.admin_port, timeout=import_seconds)
         start = time.monotonic()
         try:
-            conn.request("PUT", "/api/v1/zones/dense.example.org", body, {
+            conn.request("PUT", path, body, {
                 "Authorization": f"Bearer {operator}",
             })
             sent.set()
@@ -199,37 +205,63 @@ def dense_import(atlas, operator):
             done.set()
             sent.set()
 
-    msg = dns_request("www.a.example.org", 1)
-    # 0.25 秒ごとに 2 件。ほかの通し試験による同一送信元の RRL 窓とは重ねない。
-    longest = {"UDP": 0.0, "TCP": 0.0}
-    pairs = 0
+    def probe(protocol, msg):
+        if protocol == "UDP":
+            return udp_exchange(atlas.dns_port, msg, timeout=dns_seconds)
+        with socket.create_connection(("127.0.0.1", atlas.dns_port), timeout=dns_seconds) as stream:
+            return tcp_exchange(stream, msg)
+
+    def check_address(name, protocol, reply, addresses):
+        # 問い合わせの後に圧縮名の A レコードが 1 件だけあることを確認する。
+        question = dns_request(name, 1)
+        if (len(reply) != len(question) + 16
+                or struct.unpack_from(">6H", reply) != (0x1234, 0x8500, 1, 1, 0, 0)
+                or reply[12:len(question)] != question[12:]
+                or struct.unpack_from(">HHHIH", reply, len(question)) != (0xc00c, 1, 1, 300, 4)
+                or reply[-4:] not in addresses):
+            raise SystemExit(f"FAIL: {name} DNS/{protocol} が誤った A 応答を返した")
+
+    probes = (
+        ("www.a.example.org", (new_address,)),
+        ("www.dense.example.org", (old_address, new_address)),
+    )
+    # 0.25 秒ごとに 4 件。送信元ごとの RRL（毎秒 20 件）の範囲内に収める。
+    longest = {name: {"UDP": 0.0, "TCP": 0.0} for name, _ in probes}
+    old_seen = set()
+    rounds = 0
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = pool.submit(put)
         expect(sent.wait(import_seconds), "密なゾーンの PUT 本文を送信できる")
         while not done.is_set():
-            for protocol in longest:
-                start = time.monotonic()
-                if protocol == "TCP":
-                    with socket.create_connection(("127.0.0.1", atlas.dns_port), timeout=dns_seconds) as stream:
-                        reply = tcp_exchange(stream, msg)
-                else:
-                    reply = udp_exchange(atlas.dns_port, msg, timeout=dns_seconds)
-                elapsed = time.monotonic() - start
-                if (struct.unpack_from(">6H", reply) != (0x1234, 0x8500, 1, 1, 0, 0)
-                        or not reply.endswith(socket.inet_aton("192.0.2.10"))):
-                    raise SystemExit(f"FAIL: 取り込み中の DNS/{protocol} が誤った応答を返した")
-                if elapsed > dns_seconds:
-                    raise SystemExit(f"FAIL: DNS/{protocol} {elapsed:.3f} 秒 > {dns_seconds} 秒")
-                longest[protocol] = max(longest[protocol], elapsed)
+            for name, addresses in probes:
+                msg = dns_request(name, 1)
+                for protocol in longest[name]:
+                    start = time.monotonic()
+                    reply = probe(protocol, msg)
+                    elapsed = time.monotonic() - start
+                    check_address(name, protocol, reply, addresses)
+                    if elapsed > dns_seconds:
+                        raise SystemExit(f"FAIL: {name} DNS/{protocol} {elapsed:.3f} 秒 > {dns_seconds} 秒")
+                    longest[name][protocol] = max(longest[name][protocol], elapsed)
+                    if reply[-4:] == old_address and not done.is_set():
+                        old_seen.add(protocol)
             if not done.is_set():
-                pairs += 1
+                rounds += 1
             done.wait(0.25)
         status, payload, elapsed = pending.result()
-    expect(status == 201, f"密なゾーンの PUT が 201 を返す（実際は {status}, {elapsed:.3f} 秒）")
+    print(f"密なゾーンの HTTP PUT（本文送信を含む） {elapsed:.3f} 秒、HTTP {status}、CI 暫定上限 {import_seconds} 秒")
+    expect(status == 200, f"密なゾーンの置き換え PUT が 200 を返す（実際は {status}, {elapsed:.3f} 秒）")
     expect(json.loads(payload)["records"] == 10000, "密なゾーンのレコード数は 10,000")
     expect(elapsed <= import_seconds, f"密なゾーンの PUT {elapsed:.3f} 秒 <= {import_seconds} 秒")
-    expect(pairs > 0, "PUT 完了前に UDP・TCP に応答できる")
-    print(f"密なゾーンの取り込み中の DNS（{pairs} 組）最大 UDP {longest['UDP']:.3f} 秒、TCP {longest['TCP']:.3f} 秒")
+    expect(rounds > 0, "PUT 完了前に両ゾーンが UDP・TCP に応答できる")
+    expect(old_seen == {"UDP", "TCP"}, "置き換え中は旧ゾーンの A レコードに UDP・TCP で答える")
+    for name, times in longest.items():
+        print(f"密なゾーンの取り込み中の DNS（{rounds} 周） {name} 最大 UDP {times['UDP']:.3f} 秒、TCP {times['TCP']:.3f} 秒")
+    name = "www.dense.example.org"
+    msg = dns_request(name, 1)
+    for protocol in ("UDP", "TCP"):
+        check_address(name, protocol, probe(protocol, msg), (new_address,))
+    print("ok: PUT 完了後は新ゾーンの A レコードに UDP・TCP で答える")
     expect(dns_query(atlas.dns_port, "r9995.dense.example.org", qtype=16, tcp=True) == (0, 1),
            "取り込んだゾーンの末尾の TXT に答える")
 

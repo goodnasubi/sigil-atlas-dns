@@ -759,6 +759,7 @@ fn write_zone(database: &Database, tx: &mut Tx, z: &Zone, now: Int, replace: Boo
   }
   // 同じ長さの行が並ぶと、sigil-db の分割は同点なら左に少なく残す。
   // ID の降順に挿入すると、その左側を次の行で埋められる。
+  // この順序による性能は固定版 sigil-db の分割規則に依存する。依存先を更新するときは取り込みを再計測する。
   let mut b = batches.len();
   while b > 0 {
     b = b - 1;

@@ -142,14 +142,29 @@ struct Connection {
 }
 
 // 分割転送の付加分を含む符号化本文にも上限を設ける。
-// 管理 API のハンドラーには、密なゾーンを永続化できる実行時間を確保する。
 fn admin_http_limits() -> HttpLimits
-  intent "管理 API の本文上限とハンドラー期限を設定する"
+  intent "管理 API の本文と符号化本文の上限を設定する"
   requires none
   ensures none
   effects none
 {
-  return http.default_limits().with_body(max_body()).with_encoded_body(max_body() * 2).with_handler_ms(120000);
+  return http.default_limits().with_body(max_body()).with_encoded_body(max_body() * 2);
+}
+
+// 接続の外側の期限は PUT に必要な時間を確保し、他のメソッドには要求ごとに既定の期限を適用する。
+fn handle_admin_connection_request(lock: &Lock<AdminState>, request: &HttpRequest) -> HttpResponse
+  intent "PUT にだけ延長したハンドラー期限を適用する"
+  requires none
+  ensures none
+  effects clock, fs, task
+{
+  if request.method() == "PUT" {
+    return handle_http(&lock, &request, now_ms());
+  }
+  return match task.timeout(http.default_limits().handler_ms(), || handle_http(&lock, &request, now_ms())) {
+    Some(reply) => reply,
+    None => HttpResponse.new(503, Bytes.new()),
+  };
 }
 
 // 管理 API の待ち受けのループ。接続ごとに別のルートで処理する。budget 個の接続を受け付けて戻る（負なら戻らない）。
@@ -167,7 +182,7 @@ pub fn serve_admin(listener: &TcpListener, shared: &SyncShared<Lock<AdminState>>
         Ok(stream) => {
           accepted = accepted + 1;
           slot.start(Connection { shared: shared.clone(), conn: http.conn(stream) }, |data| {
-            http.serve_conn(&data.conn, &admin_http_limits(), |request| handle_http(data.shared.borrow(), &request, now_ms()));
+            http.serve_conn(&data.conn, &admin_http_limits().with_handler_ms(120000), |request| handle_admin_connection_request(data.shared.borrow(), &request));
           }, |data| {
             http.abort_conn(data.conn, &admin_http_limits());
           });
