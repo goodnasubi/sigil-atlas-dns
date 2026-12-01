@@ -78,4 +78,6 @@ scripts/check.sh            # SIGIL_SRC=<sigil のチェックアウト> で場�
 
 `scripts/check.sh` は、`SIGIL_COMMIT` が 40 桁の 16 進数であること・チェックアウトの HEAD が一致することを確かめ、処理系をビルドして、整形・検査・往復試験・拒否試験・ファジングを実行する。評価器とネイティブ出力（Linux x86-64 と `cc` がある場合）の両方で同じ結果になること、ファジングのダイジェストが Python の再実装でも一致することも確かめる。
 
+CI と同様にネイティブ試験と実プロセスの通し試験を必須にするには `CHECK_NATIVE=1 scripts/check.sh` を実行する（Linux x86-64、`cc`、`python3` が必要）。`SIGIL_BIN` で CLI を指定する場合も、耐久試験用に固定先の `SIGIL_SRC` が必要。
+
 固定先を更新するときは、`SIGIL_COMMIT` を新しいコミットに替え、`scripts/check.sh` を通す。
