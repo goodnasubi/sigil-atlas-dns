@@ -252,7 +252,7 @@ def dense_import(atlas, operator):
                 rounds += 1
             done.wait(0.25)
         status, payload, elapsed = pending.result()
-    print(f"密なゾーンの置き換え HTTP PUT（本文送信を含む） {elapsed:.3f} 秒、HTTP {status}、CI 暫定上限 {import_seconds} 秒")
+    print(f"密なゾーンの置き換え HTTP PUT（本文送信を含む） {elapsed:.3f} 秒、HTTP {status}、CI 上限 {import_seconds} 秒")
     expect(status == 200, f"密なゾーンの置き換え PUT が 200 を返す（実際は {status}, {elapsed:.3f} 秒）")
     expect(json.loads(payload)["records"] == 10000, "密なゾーンのレコード数は 10,000")
     expect(elapsed <= import_seconds, f"密なゾーンの PUT {elapsed:.3f} 秒 <= {import_seconds} 秒")
@@ -393,6 +393,44 @@ def legacy_db_restore(exe):
             wire = b"".join(b"\xff" + part.encode() for part in strings)
             expect(struct.unpack_from(">6H", reply) == (0x1234, 0x8500, 1, 1, 0, 0)
                    and reply.endswith(wire), "旧版 DB の TXT 全体を DNS/TCP で応答")
+
+            # 復元後に旧版の個別行（ID 1〜3）を残したまま、レコードの更新と削除を行い、再起動後も読めることを確かめる。
+            replacement = json.dumps({"name": "www", "type": "A", "ttl": 300, "value": "192.0.2.99"})
+            status, _ = call(atlas.admin_port, "PUT", path + "/records/4", op, replacement)
+            expect(status == 200, "旧版 DB の復元後にレコードを同じ ID で更新できる")
+            status, _ = call(atlas.admin_port, "DELETE", path + "/records/5", op)
+            expect(status == 200, "旧版 DB の復元後に複数断片のレコードを削除できる")
+
+            atlas.kill()
+            atlas.start()
+
+            status, body = call(atlas.admin_port, "GET", path, op)
+            zone = json.loads(body)
+            expect(status == 200 and zone["default_ttl"] == 600 and zone["records"] == 4,
+                   "旧版 DB への更新・削除と再起動後もゾーン・既定 TTL・レコード数を復元")
+            status, body = call(atlas.admin_port, "GET", path + "/records", op)
+            records = json.loads(body)["records"]
+            expect(status == 200 and [record["id"] for record in records] == [1, 2, 3, 4],
+                   "旧版 DB への更新・削除と再起動後も残存レコードの ID と順序を維持")
+            expect(records[2] == {"id": 3, "name": "ns1.example.org.", "type": "A",
+                                  "ttl": 300, "value": "192.0.2.53"},
+                   "再起動後も旧版の未編集行（ns1）を読める")
+            expect(records[3] == {"id": 4, "name": "www.example.org.", "type": "A",
+                                  "ttl": 300, "value": "192.0.2.99"},
+                   "再起動後も新版で更新した行（www）を読める")
+            expect(call(atlas.admin_port, "GET", path + "/records/5", op)[0] == 404,
+                   "再起動後も削除したレコード（ID 5）は 404")
+
+            reply = udp_exchange(atlas.dns_port, dns_request("ns1.example.org", 1))
+            expect(struct.unpack_from(">6H", reply) == (0x1234, 0x8500, 1, 1, 0, 0)
+                   and reply[-4:] == socket.inet_aton("192.0.2.53"),
+                   "再起動後も旧版の未編集行（ns1）を DNS/UDP で応答")
+            reply = udp_exchange(atlas.dns_port, dns_request("www.example.org", 1))
+            expect(struct.unpack_from(">6H", reply) == (0x1234, 0x8500, 1, 1, 0, 0)
+                   and reply[-4:] == socket.inet_aton("192.0.2.99"),
+                   "再起動後も新版で更新した行（www）を DNS/UDP で応答")
+            expect(dns_query(atlas.dns_port, "large.example.org", qtype=16) == (3, 0),
+                   "再起動後も削除したレコード（large）は NXDOMAIN")
         finally:
             atlas.kill()
 
