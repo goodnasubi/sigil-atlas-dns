@@ -1,0 +1,1351 @@
+// 管理 API（ADR 0073 決定 6、第 4 段）。ゾーン・レコードの作成・変更・削除、ゾーンファイルの取り込み・書き出し、状態の照会を
+// `/api/v1/...` で提供する。HTTP の入出力から切り離した純粋な要求処理で、`handle` が 1 要求を処理して応答を返す。
+// 待ち受け（DNS のポートとは別）と HTTP の変換は dns.adminhttp にある。入口は sigix（ADR 0056）のリバースプロキシ経由。
+//
+// 認証（dns.auth）: すべての要求は `Authorization: Bearer <rune-auth のトークン>`（audience は `sigil-atlas-dns`）。
+//   未認証は 401、権限不足（Viewer による変更）は 403。GET は Viewer・Operator、それ以外の変更は Operator だけ。
+// 変更の順序: 検査はメモリのモデル（zone.sigil）で複製に対して行い、sigil-db に ACID トランザクションで記録し、成功したときだけメモリの
+//   ストアへ差し替える。記録に失敗したらメモリは変わらない（503）。DNS の問い合わせは差し替えの瞬間までは前の状態に答える。
+// ログ（決定 5・6）: 変更は操作者の `sub` と対象ゾーン名を記録する。レコードの値そのものは記録しない。上限超過・認証失敗・ゾーンファイルの
+//   拒否（分類）も記録する。
+//
+//   GET    /api/v1/status                        照会（Viewer）
+//   GET    /api/v1/zones                         ゾーンの一覧（Viewer）
+//   GET    /api/v1/zones/{origin}                ゾーンの情報（Viewer）
+//   PUT    /api/v1/zones/{origin}                ゾーンファイルの本文（最大 4 MiB）でゾーンを作る／置き換える（Operator）
+//   DELETE /api/v1/zones/{origin}                ゾーンを消す（Operator）
+//   GET    /api/v1/zones/{origin}/zonefile       ゾーンファイルの書き出し（Viewer）
+//   GET    /api/v1/zones/{origin}/records        レコードの一覧（Viewer）
+//   POST   /api/v1/zones/{origin}/records        レコードを足す（Operator）本文: {"name","type","ttl"（省略可）,"value"}
+//   PUT    /api/v1/zones/{origin}/records/{id}   レコードを置き換える（Operator）
+//   DELETE /api/v1/zones/{origin}/records/{id}   レコードを消す（Operator）
+//   PUT    /api/v1/zones/{origin}/default-ttl    既定の TTL を変える（Operator）本文: {"ttl"}
+
+module dns.admin
+  targets server
+  trust none
+
+use argus_observe.Level;
+use dns.auth.Action;
+use dns.auth.AuthConfig;
+use dns.auth.authenticate_bearer;
+use dns.auth.authorize;
+use dns.jsonout.json_escape_str;
+use dns.name.from_dotted;
+use dns.persist.PersistError;
+use dns.persist.PersistStore;
+use dns.persist.StoredRecord;
+use dns.persist.add_record;
+use dns.persist.create_zone;
+use dns.persist.delete_zone;
+use dns.persist.get_record;
+use dns.persist.list_records;
+use dns.persist.persist_error_name;
+use dns.persist.remove_record;
+use dns.persist.replace_record;
+use dns.persist.replace_zone;
+use dns.persist.set_default_ttl;
+use dns.qlog.qname_text;
+use dns.server.Server;
+use dns.telemetry.Field;
+use dns.telemetry.decimal_text;
+use dns.telemetry.field;
+use dns.telemetry.note_log;
+use dns.telemetry.note_zone_records;
+use dns.telemetry.note_zone_removed;
+use dns.types.RData;
+use dns.types.rdata_type;
+use dns.zone.Store;
+use dns.zone.Zone;
+use dns.zone.ZoneError;
+use dns.zone.ZoneKind;
+use dns.zone.is_internal;
+use dns.zone.max_zones;
+use dns.zone.zone_add;
+use dns.zone.zone_check;
+use dns.zone.zone_error_line;
+use dns.zone.zone_new;
+use dns.zone.zone_set_default_ttl;
+use dns.zone.zone_without;
+use dns.zonefile.export_zone;
+use dns.zonefile.import_zone;
+use dns.zonefile.max_import_bytes;
+use dns.zonefile.name_text;
+use dns.zonefile.parse_record;
+use dns.zonefile.rdata_text;
+use dns.zonefile.type_text;
+
+pub struct AdminRequest {
+  method: String,
+  path: String,
+  authorization: Option<Bytes>,
+  body: Bytes,
+}
+
+pub fn new_admin_request(method: String, path: String, authorization: Option<Bytes>, body: Bytes) -> AdminRequest
+  intent "管理 API の要求を作る"
+  requires none
+  ensures none
+  effects none
+{
+  return AdminRequest { method: method, path: path, authorization: authorization, body: body };
+}
+
+pub struct AdminResponse {
+  status: Int,
+  content_type: String,
+  body: Bytes,
+}
+
+// 管理 API の状態。sigil-db のハンドル（変更はここを通して直列化する）・DNS サーバーとの共有の状態（ストアと送出器）・認証の設定。
+pub struct AdminState {
+  persist: PersistStore,
+  srv: Server,
+  auth: AuthConfig,
+}
+
+pub fn new_admin_state(persist: PersistStore, srv: Server, auth: AuthConfig) -> AdminState
+  intent "管理 API の状態を作る"
+  requires none
+  ensures none
+  effects none
+{
+  return AdminState { persist: persist, srv: srv, auth: auth };
+}
+
+// 本文の最大（ゾーンファイルの取り込みの上限と同じ）。
+pub fn max_body() -> Int
+  intent "要求の本文の最大バイト数（取り込みの上限と同じ 4 MiB）"
+  requires none
+  ensures result == 4194304
+  effects none
+{
+  return 4194304;
+}
+
+fn json_response(status: Int, body: Bytes) -> AdminResponse
+  intent "JSON の応答を作る"
+  requires 200 <= status && status <= 599
+  ensures none
+  effects none
+{
+  return AdminResponse { status: status, content_type: "application/json", body: body };
+}
+
+fn error_response(status: Int, code: &String) -> AdminResponse
+  intent "エラーの応答（{\"error\":コード}）を作る。理由の詳細は返さない"
+  requires 200 <= status && status <= 599
+  ensures none
+  effects none
+{
+  let mut b = "{\"error\":\"".as_bytes();
+  b.extend(&json_escape_str(&code));
+  b.extend(&"\"}".as_bytes());
+  return json_response(status, b);
+}
+
+fn zone_error_response(e: &ZoneError) -> AdminResponse
+  intent "ゾーンの失敗を応答にする（固有のコードと、ゾーンファイルの行番号）"
+  requires none
+  ensures none
+  effects none
+{
+  let (status, name) = zone_error_info(&e);
+  let mut b = "{\"error\":\"".as_bytes();
+  b.extend(&name.as_bytes());
+  b.extend(&"\"".as_bytes());
+  let line = zone_error_line(&e);
+  if line > 0 {
+    b.extend(&",\"line\":".as_bytes());
+    b.extend(&decimal_text(line).as_bytes());
+  }
+  b.extend(&"}".as_bytes());
+  return json_response(status, b);
+}
+
+// 失敗の状態コードと名前。重複・衝突は 409、上限・検査の失敗は 422、大きすぎるものは 413。
+fn zone_error_info(e: &ZoneError) -> (Int, String)
+  intent "ゾーンの失敗を（HTTP の状態, 名前）に写す"
+  requires none
+  ensures none
+  effects none
+{
+  return match e {
+    ZoneError.TooManyZones => (422, "too_many_zones"),
+    ZoneError.TooManyRecords => (422, "too_many_records"),
+    ZoneError.TooManyNames => (422, "too_many_names"),
+    ZoneError.ZoneExists => (409, "zone_exists"),
+    ZoneError.OutOfZone => (422, "out_of_zone"),
+    ZoneError.NameTooLong => (422, "name_too_long"),
+    ZoneError.LabelTooLong => (422, "label_too_long"),
+    ZoneError.InvalidName => (422, "invalid_name"),
+    ZoneError.BadValue => (422, "bad_value"),
+    ZoneError.UnsupportedType => (422, "unsupported_type"),
+    ZoneError.CnameConflict => (409, "cname_conflict"),
+    ZoneError.BadSoa => (422, "bad_soa"),
+    ZoneError.MissingSoa => (422, "missing_soa"),
+    ZoneError.BadTtl => (422, "bad_ttl"),
+    ZoneError.NsConflict => (409, "ns_conflict"),
+    ZoneError.TooLarge => (413, "too_large"),
+    ZoneError.Syntax(n) => (422, "syntax"),
+    ZoneError.BadRdata(n) => (422, "bad_rdata"),
+    ZoneError.BadClass(n) => (422, "bad_class"),
+    ZoneError.KindMismatch => (422, "kind_mismatch"),
+    ZoneError.MissingNs => (422, "missing_ns"),
+    ZoneError.TtlConflict => (409, "ttl_conflict"),
+  };
+}
+
+// 上限の超過（ログに「上限超過」を残す対象）か。
+fn limit_name(e: &ZoneError) -> String
+  intent "上限の超過なら、その名前（zones・records・names・import_bytes）。そうでなければ空"
+  requires none
+  ensures none
+  effects none
+{
+  return match e {
+    ZoneError.TooManyZones => "zones",
+    ZoneError.TooManyRecords => "records",
+    ZoneError.TooManyNames => "names",
+    ZoneError.TooLarge => "import_bytes",
+    _ => "",
+  };
+}
+
+fn persist_failure(e: &PersistError) -> AdminResponse
+  intent "保存の失敗を応答にする。見つからない・既にある以外は、保存先の不調として 503（理由の詳細は返さない）"
+  requires none
+  ensures none
+  effects none
+{
+  return match e {
+    PersistError.NotFound => error_response(404, &"not_found"),
+    PersistError.Exists => error_response(409, &"zone_exists"),
+    _ => error_response(503, &"storage_unavailable"),
+  };
+}
+
+fn log_event(st: &AdminState, now_ms: Int, level: Level, msg: &String, fields: &List<Field>)
+  intent "ログを 1 行、共有の待ち行列に積む"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  note_log(&st.srv.tel, now_ms, level, &msg, &fields);
+}
+
+fn method_label(m: &String) -> String
+  intent "メソッドのラベル（有限集合。集合の外は other）"
+  requires none
+  ensures none
+  effects none
+{
+  if m == "GET" || m == "POST" || m == "PUT" || m == "DELETE" {
+    return m.clone();
+  }
+  return "other";
+}
+
+// パスを '/' で分ける（クエリ文字列は無視する）。先頭の空の要素は捨てる。
+fn split_path(path: &String) -> List<String>
+  intent "パスを要素に分ける（クエリは捨てる）"
+  requires none
+  ensures none
+  effects none
+{
+  let src = path.as_bytes();
+  let mut out = List.new();
+  let mut cur = Bytes.new();
+  let mut i = 0;
+  let mut stop = false;
+  while i < src.byte_len() && !stop {
+    let c = src.get(i).unwrap_or(0);
+    if c == 63 {
+      stop = true;
+    } else if c == 47 {
+      if cur.byte_len() > 0 {
+        out.push(cur.to_string_utf8().unwrap_or(""));
+      }
+      cur = Bytes.new();
+    } else {
+      cur.push(c);
+    }
+    i = i + 1;
+  }
+  if cur.byte_len() > 0 {
+    out.push(cur.to_string_utf8().unwrap_or(""));
+  }
+  return out;
+}
+
+fn seg(parts: &List<String>, i: Int) -> String
+  intent "パスの要素（なければ空）"
+  requires none
+  ensures none
+  effects none
+{
+  return match parts.get(i) {
+    Some(p) => p.clone(),
+    None => "",
+  };
+}
+
+fn parse_number(text: &String) -> Option<Int>
+  intent "10 進の数（符号なし、9 桁まで）"
+  requires none
+  ensures none
+  effects none
+{
+  let b = text.as_bytes();
+  if b.byte_len() == 0 || b.byte_len() > 9 {
+    return None;
+  }
+  let mut v = 0;
+  let mut i = 0;
+  while i < b.byte_len() {
+    let c = b.get(i).unwrap_or(0);
+    if c < 48 || c > 57 {
+      return None;
+    }
+    v = v * 10 + (c - 48);
+    i = i + 1;
+  }
+  return Some(v);
+}
+
+// ゾーンの種別は起点から決まる（`.internal` の下は内部、それ以外は公開）。zone_new が種別と起点の食い違いを拒否するので、公開で試して、食い違えば内部にする。
+fn kind_for(origin: &Bytes) -> ZoneKind
+  intent "起点から、ゾーンの種別（内部か公開）を決める"
+  requires none
+  ensures none
+  effects none
+{
+  return match zone_new(origin.clone(), ZoneKind.Public, None) {
+    Ok(z) => ZoneKind.Public,
+    Err(e) => ZoneKind.Internal,
+  };
+}
+
+fn origin_of(text: &String) -> Option<Bytes>
+  intent "パスの起点（点区切り。末尾の点は付けても付けなくてもよい）をワイヤー形式にする"
+  requires none
+  ensures none
+  effects none
+{
+  if text == "" || text == "." {
+    return None;
+  }
+  return from_dotted(&text).ok();
+}
+
+fn zone_index(s: &Store, origin: &Bytes) -> Int
+  intent "ストアの中のゾーンの位置（なければ -1）"
+  requires none
+  ensures none
+  effects none
+{
+  let lowered = lower_bytes(&origin);
+  let mut i = 0;
+  while i < s.zones.len() {
+    match s.zones.get(i) {
+      Some(z) => {
+        if z.origin == lowered {
+          return i;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+fn lower_bytes(b: &Bytes) -> Bytes
+  intent "ASCII の大文字を小文字にする"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  let mut i = 0;
+  while i < b.byte_len() {
+    let c = b.get(i).unwrap_or(0);
+    if c >= 65 && c <= 90 {
+      out.push(c + 32);
+    } else {
+      out.push(c);
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+// ストアのゾーンの複製を取り出す（ロックは短く持つ）。
+fn zone_copy(st: &AdminState, origin: &Bytes) -> Option<Zone>
+  intent "共有のストアから、起点のゾーンの複製を取り出す"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  match st.srv.store.acquire() {
+    Ok(guard) => {
+      let store = guard.get();
+      let idx = zone_index(&store, &origin);
+      if idx < 0 {
+        return None;
+      }
+      return store.zones.get(idx).map(|z| z.clone());
+    }
+    Err(e) => {
+      return None;
+    }
+  }
+}
+
+// ストアのゾーンを差し替える（nz が None なら消す。起点がなければ足す）。差し替えは 1 回のロックの中で行う。
+fn swap_zone(st: &AdminState, origin: &Bytes, nz: Option<Zone>) -> Bool
+  intent "共有のストアのゾーンを差し替える（消す・足すを含む）"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  let lowered = lower_bytes(&origin);
+  match st.srv.store.acquire() {
+    Ok(guard) => {
+      let mut g = guard;
+      let store = g.get_mut();
+      let mut next = List.new();
+      let mut placed = false;
+      let mut i = 0;
+      while i < store.zones.len() {
+        match store.zones.get(i) {
+          Some(z) => {
+            if z.origin == lowered {
+              match nz.clone() {
+                Some(fresh) => {
+                  next.push(fresh);
+                }
+                None => {}
+              }
+              placed = true;
+            } else {
+              next.push(z.clone());
+            }
+          }
+          None => {}
+        }
+        i = i + 1;
+      }
+      if !placed {
+        match nz {
+          Some(fresh) => {
+            next.push(fresh);
+          }
+          None => {}
+        }
+      }
+      store.zones = next;
+      return true;
+    }
+    Err(e) => {
+      return false;
+    }
+  }
+}
+
+fn zone_count(st: &AdminState) -> Int
+  intent "共有のストアのゾーンの数"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  return match st.srv.store.acquire() {
+    Ok(guard) => guard.get().zones.len(),
+    Err(e) => 0,
+  };
+}
+
+fn kind_name(z: &Zone) -> String
+  intent "ゾーンの種別の名前"
+  requires none
+  ensures none
+  effects none
+{
+  if is_internal(&z.kind) {
+    return "internal";
+  }
+  return "public";
+}
+
+fn push_text(out: &mut Bytes, s: &String)
+  intent "JSON の文字列として足す（エスケープする）"
+  requires none
+  ensures none
+  effects none
+{
+  out.push(34);
+  out.extend(&json_escape_str(&s));
+  out.push(34);
+}
+
+fn zone_json(z: &Zone) -> Bytes
+  intent "ゾーンの情報の JSON（起点・種別・既定の TTL・レコード数）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = "{\"origin\":".as_bytes();
+  push_text(&mut b, &name_text(&z.origin));
+  b.extend(&",\"kind\":".as_bytes());
+  push_text(&mut b, &kind_name(&z));
+  b.extend(&",\"default_ttl\":".as_bytes());
+  b.extend(&decimal_text(z.default_ttl).as_bytes());
+  b.extend(&",\"records\":".as_bytes());
+  b.extend(&decimal_text(z.record_count).as_bytes());
+  b.push(125);
+  return b;
+}
+
+fn zone_field(z: &Zone) -> String
+  intent "ログに出すゾーン名（小文字・許可文字のみ）"
+  requires none
+  ensures none
+  effects none
+{
+  return qname_text(&z.origin);
+}
+
+fn origin_field(origin: &Bytes) -> String
+  intent "ログに出すゾーン名（小文字・許可文字のみ）"
+  requires none
+  ensures none
+  effects none
+{
+  return qname_text(&origin);
+}
+
+fn record_json(r: &StoredRecord) -> Bytes
+  intent "レコードの JSON（ID・名前・種別・TTL・値）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = "{\"id\":".as_bytes();
+  b.extend(&decimal_text(r.id).as_bytes());
+  b.extend(&",\"name\":".as_bytes());
+  push_text(&mut b, &name_text(&r.owner));
+  b.extend(&",\"type\":".as_bytes());
+  push_text(&mut b, &type_text(rdata_type(&r.rdata)));
+  b.extend(&",\"ttl\":".as_bytes());
+  b.extend(&decimal_text(r.ttl).as_bytes());
+  b.extend(&",\"value\":".as_bytes());
+  push_text(&mut b, &rdata_text(&r.rdata));
+  b.push(125);
+  return b;
+}
+
+// JSON の本文から、文字列のメンバーを読む。
+fn json_string(doc: &JsonValue, name: &String) -> Option<String>
+  intent "JSON のオブジェクトの文字列メンバーを読む"
+  requires none
+  ensures none
+  effects none
+{
+  let nodes = doc.nodes();
+  match nodes.get(doc.root()) {
+    Some(JsonNode.Object(fields)) => {
+      let mut i = 0;
+      while i < fields.len() {
+        match fields.get(i) {
+          Some(f) => {
+            if f.name() == name {
+              match nodes.get(f.index()) {
+                Some(JsonNode.Str(s)) => {
+                  return Some(s.clone());
+                }
+                _ => {}
+              }
+            }
+          }
+          None => {}
+        }
+        i = i + 1;
+      }
+    }
+    _ => {}
+  }
+  return None;
+}
+
+fn json_int(doc: &JsonValue, name: &String) -> Option<Int>
+  intent "JSON のオブジェクトの整数メンバーを読む"
+  requires none
+  ensures none
+  effects none
+{
+  let nodes = doc.nodes();
+  match nodes.get(doc.root()) {
+    Some(JsonNode.Object(fields)) => {
+      let mut i = 0;
+      while i < fields.len() {
+        match fields.get(i) {
+          Some(f) => {
+            if f.name() == name {
+              match nodes.get(f.index()) {
+                Some(JsonNode.Int(v)) => {
+                  return Some(v + 0);
+                }
+                _ => {}
+              }
+            }
+          }
+          None => {}
+        }
+        i = i + 1;
+      }
+    }
+    _ => {}
+  }
+  return None;
+}
+
+// 種別は英数字だけ（1 語）。名前・値は改行を含まない（1 行）。
+fn one_word(s: &String) -> Bool
+  intent "空でなく、英数字だけの 1 語か"
+  requires none
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  if b.byte_len() == 0 || b.byte_len() > 16 {
+    return false;
+  }
+  let mut i = 0;
+  while i < b.byte_len() {
+    let c = b.get(i).unwrap_or(0);
+    if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn no_break(s: &String) -> Bool
+  intent "改行・復帰・NUL を含まないか"
+  requires none
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  let mut i = 0;
+  while i < b.byte_len() {
+    let c = b.get(i).unwrap_or(0);
+    if c == 10 || c == 13 || c == 0 {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+// レコードの JSON を、ゾーンファイルの 1 行にして読む。戻り値は（所有者名, TTL, RDATA）。
+// 失敗は応答（400: JSON が読めない・欠けている、ゾーンの失敗は 409/413/422）。
+fn read_record_body(body: &Bytes, origin: &Bytes, default_ttl: Int) -> Result<(Bytes, Int, RData), AdminResponse>
+  intent "管理 API のレコードの JSON を、所有者名・TTL・RDATA に読む"
+  requires none
+  ensures none
+  effects none
+{
+  if body.byte_len() > 65536 {
+    return Err(error_response(413, &"too_large"));
+  }
+  let doc = json.parse(&body).map_err(|e| error_response(400, &"invalid_json"))?;
+  let name = json_string(&doc, &"name").ok_or(error_response(400, &"invalid_record"))?;
+  let kind = json_string(&doc, &"type").ok_or(error_response(400, &"invalid_record"))?;
+  let value = json_string(&doc, &"value").ok_or(error_response(400, &"invalid_record"))?;
+  if name == "" || !one_word(&kind) || !no_break(&name) || !no_break(&value) || name.as_bytes().get(0).unwrap_or(0) == 32 || name.as_bytes().get(0).unwrap_or(0) == 9 {
+    return Err(error_response(400, &"invalid_record"));
+  }
+  // 名前は 1 語（空白・引用符・括弧・セミコロンを含まない）。値は種別ごとの書き方。
+  let nb = name.as_bytes();
+  let mut k = 0;
+  while k < nb.byte_len() {
+    let c = nb.get(k).unwrap_or(0);
+    if c <= 32 || c == 34 || c == 40 || c == 41 || c == 59 {
+      return Err(error_response(400, &"invalid_record"));
+    }
+    k = k + 1;
+  }
+  let mut ttl_text = Bytes.new();
+  match json_int(&doc, &"ttl") {
+    Some(t) => {
+      if t < 0 {
+        return Err(error_response(422, &"bad_ttl"));
+      }
+      ttl_text.extend(&decimal_text(t).as_bytes());
+    }
+    None => {}
+  }
+  let mut line = name.as_bytes();
+  line.push(32);
+  if ttl_text.byte_len() > 0 {
+    line.extend(&ttl_text);
+    line.push(32);
+  }
+  line.extend(&"IN ".as_bytes());
+  line.extend(&kind.as_bytes());
+  line.push(32);
+  line.extend(&value.as_bytes());
+  let text = line.to_string_utf8().map_err(|e| error_response(400, &"invalid_record"))?;
+  return parse_record(&text, &origin, default_ttl).map_err(|e| zone_error_response(&e));
+}
+
+fn id_of(parts: &List<String>, i: Int) -> Option<Int>
+  intent "パスの要素をレコード ID（1 以上）として読む"
+  requires none
+  ensures none
+  effects none
+{
+  let n = parse_number(&seg(&parts, i))?;
+  if n < 1 {
+    return None;
+  }
+  return Some(n);
+}
+
+// ---- 照会 ----
+
+fn do_status(st: &AdminState) -> AdminResponse
+  intent "状態の照会: ゾーン数・レコード総数・上限"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  let mut zones = 0;
+  let mut records = 0;
+  match st.srv.store.acquire() {
+    Ok(guard) => {
+      let store = guard.get();
+      zones = store.zones.len();
+      let mut i = 0;
+      while i < store.zones.len() {
+        match store.zones.get(i) {
+          Some(z) => {
+            records = records + z.record_count;
+          }
+          None => {}
+        }
+        i = i + 1;
+      }
+    }
+    Err(e) => {
+      return error_response(503, &"unavailable");
+    }
+  }
+  let mut b = "{\"zones\":".as_bytes();
+  b.extend(&decimal_text(zones).as_bytes());
+  b.extend(&",\"records\":".as_bytes());
+  b.extend(&decimal_text(records).as_bytes());
+  b.extend(&",\"max_zones\":".as_bytes());
+  b.extend(&decimal_text(max_zones()).as_bytes());
+  b.extend(&",\"max_records_per_zone\":10000,\"max_import_bytes\":".as_bytes());
+  b.extend(&decimal_text(max_import_bytes()).as_bytes());
+  b.push(125);
+  return json_response(200, b);
+}
+
+fn do_list_zones(st: &AdminState) -> AdminResponse
+  intent "ゾーンの一覧"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  let mut b = "{\"zones\":[".as_bytes();
+  match st.srv.store.acquire() {
+    Ok(guard) => {
+      let store = guard.get();
+      let mut i = 0;
+      while i < store.zones.len() {
+        match store.zones.get(i) {
+          Some(z) => {
+            if i > 0 {
+              b.push(44);
+            }
+            b.extend(&zone_json(&z));
+          }
+          None => {}
+        }
+        i = i + 1;
+      }
+    }
+    Err(e) => {
+      return error_response(503, &"unavailable");
+    }
+  }
+  b.extend(&"]}".as_bytes());
+  return json_response(200, b);
+}
+
+fn do_get_zone(st: &AdminState, origin: &Bytes) -> AdminResponse
+  intent "ゾーンの情報"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  return match zone_copy(&st, &origin) {
+    Some(z) => json_response(200, zone_json(&z)),
+    None => error_response(404, &"not_found"),
+  };
+}
+
+fn do_zonefile(st: &AdminState, origin: &Bytes) -> AdminResponse
+  intent "ゾーンファイルの書き出し（取り込める書き方）"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  return match zone_copy(&st, &origin) {
+    Some(z) => match export_zone(&z) {
+      Ok(text) => AdminResponse { status: 200, content_type: "text/plain; charset=utf-8", body: text.as_bytes() },
+      Err(e) => zone_error_response(&e),
+    },
+    None => error_response(404, &"not_found"),
+  };
+}
+
+fn do_list_records(st: &mut AdminState, origin: &Bytes) -> AdminResponse
+  intent "ゾーンのレコードの一覧（ID つき）"
+  requires none
+  ensures none
+  effects fs
+{
+  match list_records(&mut st.persist, &origin) {
+    Ok(records) => {
+      let mut b = "{\"records\":[".as_bytes();
+      let mut i = 0;
+      while i < records.len() {
+        match records.get(i) {
+          Some(r) => {
+            if i > 0 {
+              b.push(44);
+            }
+            b.extend(&record_json(&r));
+          }
+          None => {}
+        }
+        i = i + 1;
+      }
+      b.extend(&"]}".as_bytes());
+      return json_response(200, b);
+    }
+    Err(e) => {
+      return persist_failure(&e);
+    }
+  }
+}
+
+// ---- 変更 ----
+
+fn limit_log(st: &AdminState, now_ms: Int, e: &ZoneError, zone: &String)
+  intent "上限の超過をログに残す"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  let which = limit_name(&e);
+  if which != "" {
+    let mut fields = List.new();
+    fields.push(field("limit", which));
+    fields.push(field("zone", zone.clone()));
+    log_event(&st, now_ms, Level.Warn, &"limit_exceeded", &fields);
+  }
+}
+
+fn change_log(st: &AdminState, now_ms: Int, msg: &String, sub: &String, zone: &String)
+  intent "変更をログに残す（操作者の sub と対象ゾーン名。レコードの値は出さない）"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  let mut fields = List.new();
+  fields.push(field("sub", sub.clone()));
+  fields.push(field("zone", zone.clone()));
+  log_event(&st, now_ms, Level.Info, &msg, &fields);
+}
+
+fn storage_log(st: &AdminState, now_ms: Int, e: &PersistError)
+  intent "保存の失敗をログに残す"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  let mut fields = List.new();
+  fields.push(field("cause", persist_error_name(&e)));
+  log_event(&st, now_ms, Level.Error, &"storage_failed", &fields);
+}
+
+fn load_zone(st: &AdminState, text: &String, origin: &Bytes, zname: &String, now_ms: Int) -> Result<Zone, AdminResponse>
+  intent "ゾーンファイルを読む。失敗は、上限・分類をログに残して応答にする"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  match import_zone(&text, &origin, kind_for(&origin), None) {
+    Ok(z) => {
+      return Ok(z);
+    }
+    Err(e) => {
+      limit_log(&st, now_ms, &e, &zname);
+      let (code, class) = zone_error_info(&e);
+      let mut fields = List.new();
+      fields.push(field("zone", zname.clone()));
+      fields.push(field("class", class));
+      log_event(&st, now_ms, Level.Warn, &"zonefile_rejected", &fields);
+      return Err(zone_error_response(&e));
+    }
+  }
+}
+
+fn storage_fail(st: &AdminState, now_ms: Int, e: &PersistError) -> AdminResponse
+  intent "保存の失敗をログに残し、応答にする"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  storage_log(&st, now_ms, &e);
+  return persist_failure(&e);
+}
+
+fn do_put_zone(st: &mut AdminState, origin: &Bytes, body: &Bytes, sub: &String, now_ms: Int) -> AdminResponse
+  intent "do_put_zone（応答を返す。失敗も応答）"
+  requires none
+  ensures none
+  effects fs, task.share, task.suspend
+{
+  return match do_put_zone_inner(&mut st, &origin, &body, &sub, now_ms) {
+    Ok(r) => r,
+    Err(r) => r,
+  };
+}
+
+fn do_put_zone_inner(st: &mut AdminState, origin: &Bytes, body: &Bytes, sub: &String, now_ms: Int) -> Result<AdminResponse, AdminResponse>
+  intent "ゾーンファイルでゾーンを作る、または置き換える"
+  requires none
+  ensures none
+  effects fs, task.share, task.suspend
+{
+  let zname = origin_field(&origin);
+  if body.byte_len() > max_import_bytes() {
+    limit_log(&st, now_ms, &ZoneError.TooLarge, &zname);
+    return Ok(error_response(413, &"too_large"));
+  }
+  let text = body.to_string_utf8().map_err(|e| error_response(400, &"invalid_encoding"))?;
+  let zone = load_zone(&st, &text, &origin, &zname, now_ms)?;
+  match zone_check(&zone) {
+    Ok(u) => {}
+    Err(e) => {
+      return Ok(zone_error_response(&e));
+    }
+  }
+  let existing = zone_copy(&st, &origin);
+  let replacing = existing.is_some();
+  if !replacing && zone_count(&st) >= max_zones() {
+    limit_log(&st, now_ms, &ZoneError.TooManyZones, &zname);
+    return Ok(zone_error_response(&ZoneError.TooManyZones));
+  }
+  let saved = match replacing {
+    true => replace_zone(&mut st.persist, &zone, now_ms),
+    false => create_zone(&mut st.persist, &zone, now_ms),
+  };
+  match saved {
+    Ok(u) => {}
+    Err(e) => {
+      storage_log(&st, now_ms, &e);
+      return Ok(persist_failure(&e));
+    }
+  }
+  let _ = swap_zone(&st, &origin, Some(zone.clone()));
+  note_zone_records(&st.srv.tel, &zname, zone.record_count);
+  if replacing {
+    change_log(&st, now_ms, &"zone_replaced", &sub, &zname);
+    return Ok(json_response(200, zone_json(&zone)));
+  }
+  change_log(&st, now_ms, &"zone_created", &sub, &zname);
+  return Ok(json_response(201, zone_json(&zone)));
+}
+
+fn do_delete_zone(st: &mut AdminState, origin: &Bytes, sub: &String, now_ms: Int) -> AdminResponse
+  intent "do_delete_zone（応答を返す。失敗も応答）"
+  requires none
+  ensures none
+  effects fs, task.share, task.suspend
+{
+  return match do_delete_zone_inner(&mut st, &origin, &sub, now_ms) {
+    Ok(r) => r,
+    Err(r) => r,
+  };
+}
+
+fn do_delete_zone_inner(st: &mut AdminState, origin: &Bytes, sub: &String, now_ms: Int) -> Result<AdminResponse, AdminResponse>
+  intent "ゾーンを消す"
+  requires none
+  ensures none
+  effects fs, task.share, task.suspend
+{
+  let zname = origin_field(&origin);
+  if zone_copy(&st, &origin).is_none() {
+    return Ok(error_response(404, &"not_found"));
+  }
+  match delete_zone(&mut st.persist, &origin) {
+    Ok(u) => {}
+    Err(e) => {
+      storage_log(&st, now_ms, &e);
+      return Ok(persist_failure(&e));
+    }
+  }
+  let _ = swap_zone(&st, &origin, None);
+  note_zone_removed(&st.srv.tel, &zname);
+  change_log(&st, now_ms, &"zone_deleted", &sub, &zname);
+  return Ok(json_response(200, "{\"deleted\":true}".as_bytes()));
+}
+
+fn do_add_record(st: &mut AdminState, origin: &Bytes, body: &Bytes, sub: &String, now_ms: Int) -> AdminResponse
+  intent "do_add_record（応答を返す。失敗も応答）"
+  requires none
+  ensures none
+  effects fs, task.share, task.suspend
+{
+  return match do_add_record_inner(&mut st, &origin, &body, &sub, now_ms) {
+    Ok(r) => r,
+    Err(r) => r,
+  };
+}
+
+fn do_add_record_inner(st: &mut AdminState, origin: &Bytes, body: &Bytes, sub: &String, now_ms: Int) -> Result<AdminResponse, AdminResponse>
+  intent "レコードを足す"
+  requires none
+  ensures none
+  effects fs, task.share, task.suspend
+{
+  let zname = origin_field(&origin);
+  let zone = zone_copy(&st, &origin).ok_or(error_response(404, &"not_found"))?;
+  let (owner, ttl, rdata) = read_record_body(&body, &origin, zone.default_ttl)?;
+  let mut next = zone.clone();
+  match zone_add(&mut next, &owner, ttl, rdata.clone()) {
+    Ok(added) => {
+      if added == 0 {
+        return Ok(error_response(409, &"duplicate"));
+      }
+    }
+    Err(e) => {
+      limit_log(&st, now_ms, &e, &zname);
+      return Ok(zone_error_response(&e));
+    }
+  }
+  let added_id = add_record(&mut st.persist, &origin, &owner, ttl, &rdata, now_ms);
+  let id = added_id.map_err(|e| storage_fail(&st, now_ms, &e))?;
+  let _ = swap_zone(&st, &origin, Some(next.clone()));
+  note_zone_records(&st.srv.tel, &zname, next.record_count);
+  change_log(&st, now_ms, &"record_added", &sub, &zname);
+  let mut b = "{\"id\":".as_bytes();
+  b.extend(&decimal_text(id).as_bytes());
+  b.push(125);
+  return Ok(json_response(201, b));
+}
+
+fn do_replace_record(st: &mut AdminState, origin: &Bytes, id: Int, body: &Bytes, sub: &String, now_ms: Int) -> AdminResponse
+  intent "do_replace_record（応答を返す。失敗も応答）"
+  requires none
+  ensures none
+  effects fs, task.share, task.suspend
+{
+  return match do_replace_record_inner(&mut st, &origin, id, &body, &sub, now_ms) {
+    Ok(r) => r,
+    Err(r) => r,
+  };
+}
+
+fn do_replace_record_inner(st: &mut AdminState, origin: &Bytes, id: Int, body: &Bytes, sub: &String, now_ms: Int) -> Result<AdminResponse, AdminResponse>
+  intent "レコードを置き換える（ID は変えない）"
+  requires none
+  ensures none
+  effects fs, task.share, task.suspend
+{
+  let zname = origin_field(&origin);
+  let zone = zone_copy(&st, &origin).ok_or(error_response(404, &"not_found"))?;
+  let prev = get_record(&mut st.persist, &origin, id).map_err(|e| persist_failure(&e))?;
+  let (owner, ttl, rdata) = read_record_body(&body, &origin, zone.default_ttl)?;
+  let (fresh, removed) = zone_without(&zone, &prev.owner, &prev.rdata).map_err(|e| zone_error_response(&e))?;
+  let mut next = fresh;
+  if removed != 1 {
+    return Ok(error_response(500, &"inconsistent"));
+  }
+  match zone_add(&mut next, &owner, ttl, rdata.clone()) {
+    Ok(added) => {
+      if added == 0 {
+        return Ok(error_response(409, &"duplicate"));
+      }
+    }
+    Err(e) => {
+      limit_log(&st, now_ms, &e, &zname);
+      return Ok(zone_error_response(&e));
+    }
+  }
+  match zone_check(&next) {
+    Ok(u) => {}
+    Err(e) => {
+      return Ok(zone_error_response(&e));
+    }
+  }
+  match replace_record(&mut st.persist, &origin, id, &owner, ttl, &rdata, now_ms) {
+    Ok(u) => {}
+    Err(e) => {
+      storage_log(&st, now_ms, &e);
+      return Ok(persist_failure(&e));
+    }
+  }
+  let _ = swap_zone(&st, &origin, Some(next.clone()));
+  note_zone_records(&st.srv.tel, &zname, next.record_count);
+  change_log(&st, now_ms, &"record_replaced", &sub, &zname);
+  let mut b = "{\"id\":".as_bytes();
+  b.extend(&decimal_text(id).as_bytes());
+  b.push(125);
+  return Ok(json_response(200, b));
+}
+
+fn do_delete_record(st: &mut AdminState, origin: &Bytes, id: Int, sub: &String, now_ms: Int) -> AdminResponse
+  intent "do_delete_record（応答を返す。失敗も応答）"
+  requires none
+  ensures none
+  effects fs, task.share, task.suspend
+{
+  return match do_delete_record_inner(&mut st, &origin, id, &sub, now_ms) {
+    Ok(r) => r,
+    Err(r) => r,
+  };
+}
+
+fn do_delete_record_inner(st: &mut AdminState, origin: &Bytes, id: Int, sub: &String, now_ms: Int) -> Result<AdminResponse, AdminResponse>
+  intent "レコードを消す（起点の SOA・NS を消してゾーンが成り立たなくなる削除は拒否する）"
+  requires none
+  ensures none
+  effects fs, task.share, task.suspend
+{
+  let zname = origin_field(&origin);
+  let zone = zone_copy(&st, &origin).ok_or(error_response(404, &"not_found"))?;
+  let prev = get_record(&mut st.persist, &origin, id).map_err(|e| persist_failure(&e))?;
+  let (next, removed) = zone_without(&zone, &prev.owner, &prev.rdata).map_err(|e| zone_error_response(&e))?;
+  if removed != 1 {
+    return Ok(error_response(500, &"inconsistent"));
+  }
+  match zone_check(&next) {
+    Ok(u) => {}
+    Err(e) => {
+      return Ok(error_response(409, &"would_break_zone"));
+    }
+  }
+  match remove_record(&mut st.persist, &origin, id, now_ms) {
+    Ok(u) => {}
+    Err(e) => {
+      storage_log(&st, now_ms, &e);
+      return Ok(persist_failure(&e));
+    }
+  }
+  let _ = swap_zone(&st, &origin, Some(next.clone()));
+  note_zone_records(&st.srv.tel, &zname, next.record_count);
+  change_log(&st, now_ms, &"record_removed", &sub, &zname);
+  return Ok(json_response(200, "{\"deleted\":true}".as_bytes()));
+}
+
+fn do_set_ttl(st: &mut AdminState, origin: &Bytes, body: &Bytes, sub: &String, now_ms: Int) -> AdminResponse
+  intent "do_set_ttl（応答を返す。失敗も応答）"
+  requires none
+  ensures none
+  effects fs, task.share, task.suspend
+{
+  return match do_set_ttl_inner(&mut st, &origin, &body, &sub, now_ms) {
+    Ok(r) => r,
+    Err(r) => r,
+  };
+}
+
+fn do_set_ttl_inner(st: &mut AdminState, origin: &Bytes, body: &Bytes, sub: &String, now_ms: Int) -> Result<AdminResponse, AdminResponse>
+  intent "ゾーンの既定の TTL を変える（5〜86,400 秒）"
+  requires none
+  ensures none
+  effects fs, task.share, task.suspend
+{
+  let zname = origin_field(&origin);
+  let zone = zone_copy(&st, &origin).ok_or(error_response(404, &"not_found"))?;
+  if body.byte_len() > 4096 {
+    return Ok(error_response(413, &"too_large"));
+  }
+  let doc = json.parse(&body).map_err(|e| error_response(400, &"invalid_json"))?;
+  let ttl = json_int(&doc, &"ttl").ok_or(error_response(400, &"invalid_record"))?;
+  let mut next = zone.clone();
+  match zone_set_default_ttl(&mut next, ttl) {
+    Ok(u) => {}
+    Err(e) => {
+      return Ok(zone_error_response(&e));
+    }
+  }
+  match set_default_ttl(&mut st.persist, &origin, ttl, now_ms) {
+    Ok(u) => {}
+    Err(e) => {
+      storage_log(&st, now_ms, &e);
+      return Ok(persist_failure(&e));
+    }
+  }
+  let _ = swap_zone(&st, &origin, Some(next.clone()));
+  change_log(&st, now_ms, &"zone_ttl_changed", &sub, &zname);
+  return Ok(json_response(200, zone_json(&next)));
+}
+
+// ---- 入口 ----
+
+fn auth_log(st: &AdminState, now_ms: Int, reason: &String, method: &String)
+  intent "認証・認可の失敗をログに残す（理由とメソッドだけ。パスや値は出さない）"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  let mut fields = List.new();
+  fields.push(field("reason", reason.clone()));
+  fields.push(field("method", method_label(&method)));
+  log_event(&st, now_ms, Level.Warn, &"auth_failed", &fields);
+}
+
+// 1 つの要求を処理する。now_ms は壁時計（トークンの期限の検査とログの時刻に使う）。
+pub fn handle(st: &mut AdminState, req: &AdminRequest, now_ms: Int) -> AdminResponse
+  intent "管理 API の要求を、認証・認可・経路の順に処理して応答を返す"
+  requires none
+  ensures none
+  effects fs, task.share, task.suspend
+{
+  let parts = split_path(&req.path);
+  if seg(&parts, 0) != "api" || seg(&parts, 1) != "v1" {
+    return error_response(404, &"not_found");
+  }
+  if req.body.byte_len() > max_body() {
+    return error_response(413, &"too_large");
+  }
+  // 認証（401）。理由別の詳細は返さない。
+  let mut sub = "";
+  match authenticate_bearer(&st.auth, req.authorization.clone(), now_ms / 1000) {
+    Ok(s) => {
+      sub = s;
+    }
+    Err(e) => {
+      auth_log(&st, now_ms, &"unauthorized", &req.method);
+      return AdminResponse { status: 401, content_type: "application/json", body: "{\"error\":\"unauthorized\"}".as_bytes() };
+    }
+  }
+  // 認可（403）。照会（GET）は Viewer と Operator、それ以外は Operator だけ。
+  let action = match req.method == "GET" {
+    true => Action.Query,
+    false => Action.Mutate,
+  };
+  match authorize(&st.auth, &sub, &action) {
+    Ok(role) => {}
+    Err(e) => {
+      auth_log(&st, now_ms, &"forbidden", &req.method);
+      return error_response(403, &"forbidden");
+    }
+  }
+  let m = req.method.clone();
+  let top = seg(&parts, 2);
+  if top == "status" && parts.len() == 3 {
+    if m == "GET" {
+      return do_status(&st);
+    }
+    return error_response(405, &"method_not_allowed");
+  }
+  if top != "zones" {
+    return error_response(404, &"not_found");
+  }
+  if parts.len() == 3 {
+    if m == "GET" {
+      return do_list_zones(&st);
+    }
+    return error_response(405, &"method_not_allowed");
+  }
+  let mut origin = Bytes.new();
+  match origin_of(&seg(&parts, 3)) {
+    Some(o) => {
+      origin = o;
+    }
+    None => {
+      return error_response(400, &"invalid_origin");
+    }
+  }
+  if parts.len() == 4 {
+    if m == "GET" {
+      return do_get_zone(&st, &origin);
+    }
+    if m == "PUT" {
+      return do_put_zone(&mut st, &origin, &req.body, &sub, now_ms);
+    }
+    if m == "DELETE" {
+      return do_delete_zone(&mut st, &origin, &sub, now_ms);
+    }
+    return error_response(405, &"method_not_allowed");
+  }
+  let what = seg(&parts, 4);
+  if parts.len() == 5 && what == "zonefile" {
+    if m == "GET" {
+      return do_zonefile(&st, &origin);
+    }
+    return error_response(405, &"method_not_allowed");
+  }
+  if parts.len() == 5 && what == "default-ttl" {
+    if m == "PUT" {
+      return do_set_ttl(&mut st, &origin, &req.body, &sub, now_ms);
+    }
+    return error_response(405, &"method_not_allowed");
+  }
+  if parts.len() == 5 && what == "records" {
+    if m == "GET" {
+      return do_list_records(&mut st, &origin);
+    }
+    if m == "POST" {
+      return do_add_record(&mut st, &origin, &req.body, &sub, now_ms);
+    }
+    return error_response(405, &"method_not_allowed");
+  }
+  if parts.len() == 6 && what == "records" {
+    let mut id = 0;
+    match id_of(&parts, 5) {
+      Some(i) => {
+        id = i;
+      }
+      None => {
+        return error_response(400, &"invalid_id");
+      }
+    }
+    if m == "PUT" {
+      return do_replace_record(&mut st, &origin, id, &req.body, &sub, now_ms);
+    }
+    if m == "DELETE" {
+      return do_delete_record(&mut st, &origin, id, &sub, now_ms);
+    }
+    if m == "GET" {
+      return match get_record(&mut st.persist, &origin, id) {
+        Ok(r) => json_response(200, record_json(&r)),
+        Err(e) => persist_failure(&e),
+      };
+    }
+    return error_response(405, &"method_not_allowed");
+  }
+  return error_response(404, &"not_found");
+}
+
+// 状態から sigil-db のハンドルを取り出す（閉じて開き直す試験・停止のため）。
+pub fn into_persist(st: AdminState) -> PersistStore
+  intent "管理 API の状態から、sigil-db のハンドルを取り出す"
+  requires none
+  ensures none
+  effects none
+{
+  return st.persist;
+}

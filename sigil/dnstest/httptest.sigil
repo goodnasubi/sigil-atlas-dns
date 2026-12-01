@@ -1,0 +1,203 @@
+// 第 4 段の管理 API の HTTP の層の試験（ADR 0073 決定 6）: 要求の変換・応答のヘッダー・複数の Authorization の拒否・
+// 実際の TCP の待ち受けが DNS のポートと別であること。`run` は 0 か、最初に落ちた番号を返す。
+
+module dnstest.httptest
+  targets server
+  trust none
+
+use dns.atlas.handle_http;
+use dns.atlas.serve_admin;
+use dns.server.bind_udp;
+use dns.upstream.parse_request;
+use dnstest.admintest.bearer;
+use dnstest.admintest.contains;
+use dnstest.admintest.fresh_state;
+use dnstest.admintest.key;
+use dnstest.admintest.op_id;
+use dnstest.srvclient.read_n;
+use dnstest.srvdata.test_config;
+
+fn header_of(r: &HttpResponse, name: &String) -> Option<Bytes>
+  intent "応答のヘッダーの値（なければ None）"
+  requires none
+  ensures none
+  effects none
+{
+  let hs = r.headers();
+  let mut i = 0;
+  while i < hs.len() {
+    match hs.get(i) {
+      Some(h) => {
+        if h.name() == name {
+          return Some(h.value());
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return None;
+}
+
+fn request_wire(method: &String, path: &String, auth_lines: &List<Bytes>, body: &String) -> Bytes
+  intent "HTTP/1.1 の要求のバイト列を作る（Authorization の行は呼び出し側が与える）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut w = method.as_bytes();
+  w.push(32);
+  w.extend(&path.as_bytes());
+  w.extend(&" HTTP/1.1\r\nHost: test\r\nConnection: close\r\n".as_bytes());
+  let mut i = 0;
+  while i < auth_lines.len() {
+    match auth_lines.get(i) {
+      Some(v) => {
+        w.extend(&"Authorization: ".as_bytes());
+        w.extend(&v);
+        w.extend(&"\r\n".as_bytes());
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  w.extend(&"Content-Length: ".as_bytes());
+  let n = body.byte_len();
+  let mut digits = Bytes.new();
+  if n == 0 {
+    digits.push(48);
+  }
+  let mut v = n;
+  let mut rev = Bytes.new();
+  while v > 0 {
+    rev.push(48 + v % 10);
+    v = v / 10;
+  }
+  let mut k = rev.byte_len();
+  while k > 0 {
+    k = k - 1;
+    digits.push(rev.get(k).unwrap_or(48));
+  }
+  w.extend(&digits);
+  w.extend(&"\r\n\r\n".as_bytes());
+  w.extend(&body.as_bytes());
+  return w;
+}
+
+fn http_case() -> Result<Int, Int>
+  intent "HTTP の層: 401 の WWW-Authenticate・複数の Authorization の拒否・成功時のヘッダーを確かめる"
+  requires none
+  ensures none
+  effects env, fs, task.share, task.suspend
+{
+  let now_ms = 1005000;
+  let st = fresh_state(&"http")?;
+  let lock = Lock.new(st);
+  let op = bearer(&key(), &"sigil-atlas-dns", &op_id(), 1000, 600).ok_or(1)?;
+  let none_lines = List.new();
+  let anon = parse_request(&request_wire(&"GET", &"/api/v1/status", &none_lines, &"")).ok_or(2)?;
+  let r1 = handle_http(&lock, &anon, now_ms);
+  if r1.status() != 401 || header_of(&r1, &"www-authenticate").is_none() {
+    return Err(3);
+  }
+  let mut two = List.new();
+  two.push(op.clone());
+  two.push(op.clone());
+  let dup = parse_request(&request_wire(&"GET", &"/api/v1/status", &two, &"")).ok_or(4)?;
+  if handle_http(&lock, &dup, now_ms).status() != 401 {
+    return Err(5);
+  }
+  let mut one = List.new();
+  one.push(op.clone());
+  let good = parse_request(&request_wire(&"GET", &"/api/v1/status", &one, &"")).ok_or(6)?;
+  let r2 = handle_http(&lock, &good, now_ms);
+  if r2.status() != 200 || header_of(&r2, &"cache-control") != Some("no-store".as_bytes()) || header_of(&r2, &"x-content-type-options").is_none() {
+    return Err(7);
+  }
+  if !contains(&r2.body(), &"\"max_zones\":64") {
+    return Err(8);
+  }
+  return Ok(0);
+}
+
+// 実際の TCP の待ち受け。DNS のポートとは別のポートで、管理 API が応答する。
+fn socket_case() -> Result<Int, Int>
+  intent "管理 API が DNS のポートと別の TCP ポートで待ち受け、認証つきで応答することを確かめる"
+  requires none
+  ensures none
+  effects clock, env, fs, net, task
+{
+  let st = fresh_state(&"socket")?;
+  let shared = SyncShared.new(Lock.new(st));
+  let op = bearer(&key(), &"sigil-atlas-dns", &op_id(), clock.unix_seconds().unwrap_or(0), 600).ok_or(20)?;
+  let dns = bind_udp(&test_config()).map_err(|e| 21)?;
+  let dns_port = dns.local_port();
+  let mut lines = List.new();
+  lines.push(op);
+  let wire = request_wire(&"GET", &"/api/v1/zones", &lines, &"");
+  let code = task.scope(|s| {
+    match net.listen(&"127.0.0.1", 0, 16) {
+      Ok(listener) => {
+        let port = listener.local_port();
+        if port == dns_port {
+          return 23;
+        }
+        let guard = shared.clone();
+        let h = s.spawn(move || serve_admin(&listener, &guard, 1));
+        let mut got = Bytes.new();
+        match net.connect(&"127.0.0.1", port) {
+          Ok(c0) => {
+            let mut c = c0;
+            match c.write_all(&wire) {
+              Ok(u) => {
+                got = read_n(&mut c, 65536, 3000);
+              }
+              Err(e) => {
+                return 24;
+              }
+            }
+          }
+          Err(e) => {
+            return 25;
+          }
+        }
+        let accepted = h.join();
+        if accepted != 1 {
+          return 26;
+        }
+        if !contains(&got, &"HTTP/1.1 200") || !contains(&got, &"\"zones\":[]") {
+          return 27;
+        }
+        return 0;
+      }
+      Err(e) => {
+        return 22;
+      }
+    }
+  });
+  if code != 0 {
+    return Err(code);
+  }
+  return Ok(0);
+}
+
+pub fn run() -> Int
+  intent "管理 API の HTTP の層の試験を順に実行する"
+  requires none
+  ensures none
+  effects clock, env, fs, net, task
+{
+  match http_case() {
+    Ok(u) => {}
+    Err(c) => {
+      return 1000 + c;
+    }
+  }
+  match socket_case() {
+    Ok(u) => {}
+    Err(c) => {
+      return 2000 + c;
+    }
+  }
+  return 0;
+}

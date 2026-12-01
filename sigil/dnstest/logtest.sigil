@@ -1,0 +1,440 @@
+// 第 4 段の観測の試験（ADR 0073 決定 5・決定 7 第 4 段）: ログ・メトリクス・問い合わせログの丸め。
+// 問い合わせ名の整形（小文字・許可文字・253 バイト）、接続元の /24 への丸め、メトリクス 7 種、欠落の集計と回復時の報告、
+// ログ行の最大（64 KB）、問い合わせログが既定で出ないこと（有効にしたときだけ DEBUG）、起動・停止のログ。
+// `run` は 0 か、最初に落ちた番号を返す。
+
+module dnstest.logtest
+  targets server
+  trust none
+
+use argus_observe.Level;
+use dns.addr.parse_cidr;
+use dns.atlas.log_startup;
+use dns.atlas.log_stopped;
+use dns.qlog.client_text;
+use dns.qlog.max_log_line;
+use dns.qlog.qname_text;
+use dns.server.Server;
+use dns.server.bind_udp;
+use dns.server.server_new;
+use dns.server.udp_loop;
+use dns.telemetry.batch_wire;
+use dns.telemetry.field;
+use dns.telemetry.hub_acknowledge;
+use dns.telemetry.hub_snapshot;
+use dns.telemetry.new_hub;
+use dns.telemetry.note_log;
+use dns.telemetry.note_zone_records;
+use dnstest.srvclient.query_bytes;
+use dnstest.srvclient.udp_ask;
+use dnstest.srvdata.server_store;
+use dnstest.srvdata.test_config;
+
+fn contains(hay: &Bytes, needle: &String) -> Bool
+  intent "バイト列に文字列が含まれるか"
+  requires none
+  ensures none
+  effects none
+{
+  let n = needle.as_bytes();
+  if n.byte_len() == 0 {
+    return true;
+  }
+  let mut i = 0;
+  while i + n.byte_len() <= hay.byte_len() {
+    let mut k = 0;
+    let mut same = true;
+    while k < n.byte_len() && same {
+      if hay.get(i + k).unwrap_or(0) != n.get(k).unwrap_or(1) {
+        same = false;
+      }
+      k = k + 1;
+    }
+    if same {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn wire_of(name: &String) -> Bytes
+  intent "点区切りの名前を、そのまま 1 バイトずつラベルにしたワイヤー形式にする（検査なし）"
+  requires none
+  ensures none
+  effects none
+{
+  let src = name.as_bytes();
+  let mut out = Bytes.new();
+  let mut label = Bytes.new();
+  let mut i = 0;
+  while i <= src.byte_len() {
+    let c = match i < src.byte_len() {
+      true => src.get(i).unwrap_or(46),
+      false => 46,
+    };
+    if c == 46 {
+      if label.byte_len() > 0 {
+        out.push(label.byte_len());
+        out.extend(&label);
+        label = Bytes.new();
+      }
+    } else {
+      label.push(c);
+    }
+    i = i + 1;
+  }
+  out.push(0);
+  return out;
+}
+
+// 問い合わせ名の整形と、接続元の丸め。
+fn format_case() -> Int
+  intent "問い合わせ名の整形（小文字・許可文字・253 バイト）と、接続元の /24 への丸めを確かめる"
+  requires none
+  ensures none
+  effects none
+{
+  if qname_text(&wire_of(&"WWW.Example.COM")) != "www.example.com" {
+    return 1;
+  }
+  // 許可は [a-z0-9._*-]。それ以外は ? にする（空白・引用符・改行・制御文字・バックスラッシュ・非 ASCII）。
+  if qname_text(&wire_of(&"a b.c\"d.e\\f")) != "a?b.c?d.e?f" {
+    return 2;
+  }
+  if qname_text(&wire_of(&"_dmarc.*.x-y.0")) != "_dmarc.*.x-y.0" {
+    return 3;
+  }
+  if qname_text(&wire_of(&"{\"level\":\"FATAL\"}.x")) != "??level???fatal??.x" {
+    return 4;
+  }
+  let mut rawname = Bytes.new();
+  rawname.push(3);
+  rawname.push(10);
+  rawname.push(13);
+  rawname.push(200);
+  rawname.push(0);
+  if qname_text(&rawname) != "???" {
+    return 5;
+  }
+  if qname_text(&wire_of(&"")) != "." {
+    return 6;
+  }
+  // 253 バイトで切る（63 バイトのラベル 5 つは、ドットを含めて 319 バイト）。
+  let mut long = Bytes.new();
+  let mut l = 0;
+  while l < 5 {
+    long.push(63);
+    let mut k = 0;
+    while k < 63 {
+      long.push(97 + l);
+      k = k + 1;
+    }
+    l = l + 1;
+  }
+  long.push(0);
+  let cut = qname_text(&long);
+  if cut.byte_len() != 253 {
+    return 7;
+  }
+  // 接続元は /24。下位 8 ビットを 0 にする。IPv4 以外・読めないものは -。完全なアドレスは出さない。
+  if client_text(&"192.0.2.77") != "192.0.2.0/24" {
+    return 8;
+  }
+  if client_text(&"10.255.1.254") != "10.255.1.0/24" {
+    return 9;
+  }
+  if client_text(&"127.0.0.1") != "127.0.0.0/24" {
+    return 10;
+  }
+  if client_text(&"2001:db8::1") != "-" || client_text(&"not an address") != "-" || client_text(&"") != "-" {
+    return 11;
+  }
+  return 0;
+}
+
+// 欠落の集計と回復時の報告、ログ行の最大。
+fn queue_case() -> Result<Int, Int>
+  intent "待ち行列が満杯のときの欠落の集計・回復時の報告・ログ行の最大（64 KB）を確かめる"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  let hub = Lock.new(new_hub(2, 70000));
+  let mut fields = List.new();
+  fields.push(field("k", "v"));
+  note_log(&hub, 1000, Level.Info, &"one", &fields);
+  note_log(&hub, 1000, Level.Info, &"two", &fields);
+  // 3 行目以降は捨てて、数える（処理をブロックしない）。
+  note_log(&hub, 1000, Level.Info, &"three", &fields);
+  note_log(&hub, 1000, Level.Info, &"four", &fields);
+  let first = hub_snapshot(&hub, 2000).ok_or(20)?;
+  let w1 = batch_wire(&first);
+  if !contains(&w1, &"telemetry_dropped") || !contains(&w1, &"\"dropped\":\"2\"") {
+    return Err(21);
+  }
+  if contains(&w1, &"\"three\"") || !contains(&w1, &"\"one\"") {
+    return Err(22);
+  }
+  // 送れなかったとき（ack しない）は、すべて残り、次の周期でも同じ報告をする。
+  let again = hub_snapshot(&hub, 3000).ok_or(23)?;
+  if !contains(&batch_wire(&again), &"\"dropped\":\"2\"") {
+    return Err(24);
+  }
+  // 送れたら外し、報告は一度きり。メトリクスの欠落の数は残る。
+  hub_acknowledge(&hub, &again);
+  let after = hub_snapshot(&hub, 4000).ok_or(25)?;
+  let w3 = batch_wire(&after);
+  if contains(&w3, &"telemetry_dropped\"") || contains(&w3, &"\"one\"") {
+    return Err(26);
+  }
+  if !contains(&w3, &"atlas_dns_telemetry_dropped_total") {
+    return Err(27);
+  }
+  // 1 行は 64 KB まで: 巨大なメッセージは、切り詰められる。
+  let big_hub = Lock.new(new_hub(8, 400000));
+  let mut huge = Bytes.new();
+  let mut k = 0;
+  while k < 200000 {
+    huge.push(120);
+    k = k + 1;
+  }
+  note_log(&big_hub, 1000, Level.Info, &huge.to_string_utf8().unwrap_or(""), &List.new());
+  let snap = hub_snapshot(&big_hub, 2000).ok_or(28)?;
+  let w = batch_wire(&snap);
+  let mut start = 0;
+  let mut i = 0;
+  while i < w.byte_len() {
+    if w.get(i).unwrap_or(0) == 10 {
+      if i - start + 1 > max_log_line() {
+        return Err(29);
+      }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  if !contains(&w, &"\"truncated\":true") {
+    return Err(30);
+  }
+  return Ok(0);
+}
+
+// 起動・停止のログとゾーンの読み込み。
+fn lifecycle_case() -> Result<Int, Int>
+  intent "起動・ゾーンの読み込み・停止のログが出ることを確かめる"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  let store = server_store().map_err(|e| 40)?;
+  let srv = server_new(&test_config(), store);
+  log_startup(&srv, 2, 5000);
+  log_stopped(&srv, 0 - 2, 6000);
+  note_zone_records(&srv.tel, &"example.com", 12);
+  let snap = hub_snapshot(&srv.tel, 7000).ok_or(41)?;
+  let w = batch_wire(&snap);
+  if !contains(&w, &"\"startup\"") || !contains(&w, &"zones_loaded") || !contains(&w, &"\"stopped\"") {
+    return Err(42);
+  }
+  if !contains(&w, &"\"component\":\"sigil-atlas-dns\"") {
+    return Err(43);
+  }
+  if !contains(&w, &"atlas_dns_zone_records") || !contains(&w, &"example.com") {
+    return Err(44);
+  }
+  return Ok(0);
+}
+
+fn weird_query() -> Bytes
+  intent "大文字・許可外の文字を含む名前への問い合わせ（A）"
+  requires none
+  ensures none
+  effects none
+{
+  return query_bytes(7, &"Weird!Name.Example.com", 1, 0 - 1);
+}
+
+// DNS を実際に動かして、メトリクスと問い合わせログを確かめる。log_on は問い合わせログの有効・無効。
+fn traffic_client(port: Int) -> Int
+  intent "ループバックの UDP で、答え・NXDOMAIN・REFUSED（範囲外・ACL・AXFR）・TC・パース失敗を起こす"
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  if udp_ask(port, &query_bytes(1, &"www.example.com", 1, 0 - 1), 1000).is_none() {
+    return 1;
+  }
+  if udp_ask(port, &query_bytes(2, &"nope.example.com", 1, 0 - 1), 1000).is_none() {
+    return 2;
+  }
+  if udp_ask(port, &query_bytes(3, &"outside.net", 1, 0 - 1), 1000).is_none() {
+    return 3;
+  }
+  if udp_ask(port, &query_bytes(4, &"sigix.sigil.internal", 1, 0 - 1), 1000).is_none() {
+    return 4;
+  }
+  if udp_ask(port, &query_bytes(5, &"example.com", 252, 0 - 1), 1000).is_none() {
+    return 5;
+  }
+  if udp_ask(port, &query_bytes(6, &"big.example.com", 16, 0 - 1), 1000).is_none() {
+    return 6;
+  }
+  if udp_ask(port, &weird_query(), 1000).is_none() {
+    return 7;
+  }
+  // ヘッダーだけで質問の数が 1 の、途中で切れたメッセージ（FORMERR でパース失敗の分類 truncated）。
+  let mut cut = Bytes.new();
+  cut.push_u16_be(9);
+  cut.push_u16_be(256);
+  cut.push_u16_be(1);
+  cut.push_u16_be(0);
+  cut.push_u16_be(0);
+  cut.push_u16_be(0);
+  if udp_ask(port, &cut, 1000).is_none() {
+    return 8;
+  }
+  return 0;
+}
+
+fn traffic(log_on: Bool) -> Int
+  intent "DNS を動かして問い合わせを流し、記録を確かめる（log_on は問い合わせログの有効・無効）"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  return task.scope(|s| {
+    match server_store() {
+      Ok(store) => {
+        let mut cfg = test_config();
+        cfg.query_log = log_on;
+        cfg.rrl_limit = 1000000;
+        // 内部ゾーンは 10.0.0.0/8 だけ。ループバックは許可外なので ACL の REFUSED になる。
+        match parse_cidr(&"10.0.0.0/8") {
+          Some(c) => {
+            let mut list = List.new();
+            list.push(c);
+            cfg.allow = list;
+          }
+          None => {
+            return 90;
+          }
+        }
+        let srv = server_new(&cfg, store);
+        let running = srv.clone();
+        match bind_udp(&cfg) {
+          Ok(sock) => {
+            let port = sock.local_port();
+            let mut owned = sock;
+            let h = s.spawn(move || udp_loop(&mut owned, &running, 8));
+            let r = traffic_client(port);
+            let handled = h.join();
+            if r != 0 {
+              return 100 + r;
+            }
+            if handled != 8 {
+              return 120 + handled;
+            }
+            return match check_records(&srv, log_on) {
+              Ok(u) => 0,
+              Err(c) => c,
+            };
+          }
+          Err(e) => {
+            return 91;
+          }
+        }
+      }
+      Err(e) => {
+        return 92;
+      }
+    }
+  });
+}
+
+fn check_records(srv: &Server, log_on: Bool) -> Result<Int, Int>
+  intent "送出器に溜まったログ・メトリクスを確かめる"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  let snap = hub_snapshot(&srv.tel, 9000).ok_or(200)?;
+  let w = batch_wire(&snap);
+  // メトリクス 7 種（ゾーンのレコード数は別の試験で出す）。
+  if !contains(&w, &"atlas_dns_queries_total") || !contains(&w, &"atlas_dns_query_duration_seconds") || !contains(&w, &"atlas_dns_truncated_total") {
+    return Err(201);
+  }
+  if !contains(&w, &"atlas_dns_refused_total") || !contains(&w, &"atlas_dns_parse_errors_total") || !contains(&w, &"atlas_dns_telemetry_dropped_total") {
+    return Err(202);
+  }
+  // REFUSED の理由 3 つと、パース失敗の分類、TC を数えている。
+  if !contains(&w, &"out_of_zone") || !contains(&w, &"\"acl\"") || !contains(&w, &"axfr") || !contains(&w, &"\"truncated\"") {
+    return Err(203);
+  }
+  if !contains(&w, &"NXDOMAIN") || !contains(&w, &"\"udp\"") {
+    return Err(204);
+  }
+  if !contains(&w, &"parse_failed") {
+    return Err(205);
+  }
+  // ラベルに、問い合わせ名・接続元アドレスは付かない。
+  if contains(&w, &"weird") || contains(&w, &"Weird") || contains(&w, &"127.0.0.1") {
+    if !log_on {
+      return Err(206);
+    }
+  }
+  if contains(&w, &"127.0.0.1") {
+    return Err(207);
+  }
+  let queried = contains(&w, &"\"msg\":\"query\"") || contains(&w, &"\"query\"");
+  if !log_on {
+    // 問い合わせログは既定で出ない。
+    if queried || contains(&w, &"DEBUG") {
+      return Err(208);
+    }
+    return Ok(0);
+  }
+  // 有効にしたときだけ、DEBUG で出る。名前は小文字・許可文字・接続元は /24。
+  if !contains(&w, &"DEBUG") || !contains(&w, &"weird?name.example.com") || !contains(&w, &"127.0.0.0/24") {
+    return Err(209);
+  }
+  if contains(&w, &"Weird") || contains(&w, &"!") {
+    return Err(210);
+  }
+  if !contains(&w, &"duration_us") || !contains(&w, &"nxdomain") || !contains(&w, &"refused") {
+    return Err(211);
+  }
+  return Ok(0);
+}
+
+pub fn run() -> Int
+  intent "観測の試験を順に実行する"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  let a = format_case();
+  if a != 0 {
+    return a;
+  }
+  match queue_case() {
+    Ok(u) => {}
+    Err(c) => {
+      return 1000 + c;
+    }
+  }
+  match lifecycle_case() {
+    Ok(u) => {}
+    Err(c) => {
+      return 2000 + c;
+    }
+  }
+  let d = traffic(false);
+  if d != 0 {
+    return 3000 + d;
+  }
+  let e = traffic(true);
+  if e != 0 {
+    return 4000 + e;
+  }
+  return 0;
+}

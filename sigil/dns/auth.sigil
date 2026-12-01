@@ -1,0 +1,199 @@
+module dns.auth
+  targets server
+  trust none
+
+// ADR 0073 決定 6: 管理 API のトークン検証とロール認可（sigil-rune-auth、ADR 0060・ADR 0037）。
+//
+// - 要求は `Authorization: Bearer <token>`。署名・期限・audience（`sigil-atlas-dns`）は、標準ライブラリの
+//   `web.verify_bearer`（sigil-rune-auth が発行するトークンと往復する）で検証する。audience が違うトークンは拒否する。
+// - ロールは主体名（rune-auth の `u` ＋ 32 桁 hex）から設定表で引く。表に無い主体は認証済みでもロール無しとして
+//   `Forbidden` にする。トークンにロールを載せない（rune-auth のトークンは主体だけを運ぶ）。
+// - ロールは 2 種: `Viewer` は照会のみ、`Operator` はゾーン・レコードの変更。
+// - 未認証は `Unauthorized`（401）、権限不足は `Forbidden`（403）。理由別の詳細は返さない。
+
+pub enum Role {
+  Viewer,
+  Operator,
+}
+
+pub enum Action {
+  Query,
+  Mutate,
+}
+
+pub enum AuthFailure {
+  Unauthorized,
+  Forbidden,
+}
+
+pub struct RoleEntry {
+  subject: String,
+  role: Role,
+}
+
+pub struct AuthConfig {
+  key: Secret,
+  roles: List<RoleEntry>,
+}
+
+pub fn role_entry(subject: String, role: Role) -> RoleEntry
+  intent "Bind one subject to a role."
+  requires none
+  ensures none
+  effects none
+{
+  return RoleEntry { subject: subject, role: role };
+}
+
+pub fn new_auth_config(key: Secret, roles: List<RoleEntry>) -> AuthConfig
+  intent "Build the immutable authentication configuration: the 32-byte key for the fixed audience and the role table."
+  requires none
+  ensures none
+  effects none
+{
+  return AuthConfig { key: key, roles: roles };
+}
+
+pub fn role_of(config: &AuthConfig, subject: &String) -> Option<Role>
+  intent "Look up the configured role of a subject."
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < config.roles.len() {
+    match config.roles.get(i) {
+      Some(entry) => {
+        if entry.subject == subject {
+          return Some(entry.role.clone());
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return None;
+}
+
+pub fn permits(role: &Role, action: &Action) -> Bool
+  intent "Viewer may only query; Operator may also change zones and records."
+  requires none
+  ensures none
+  effects none
+{
+  return match role {
+    Role.Operator => true,
+    Role.Viewer => match action {
+      Action.Query => true,
+      Action.Mutate => false,
+    },
+  };
+}
+
+pub fn role_name(role: &Role) -> String
+  intent "Return the fixed name of a role."
+  requires none
+  ensures none
+  effects none
+{
+  return match role {
+    Role.Viewer => "viewer",
+    Role.Operator => "operator",
+  };
+}
+
+pub fn bearer_scheme(prefix: &Bytes) -> Bool
+  intent "Compare the scheme and its single space with 'Bearer ' ignoring ASCII case."
+  requires none
+  ensures none
+  effects none
+{
+  let expected = "bearer ".as_bytes();
+  if prefix.byte_len() != 7 {
+    return false;
+  }
+  let mut i = 0;
+  while i < 7 {
+    let mut c = prefix.get(i).unwrap_or(256);
+    if c >= 65 && c <= 90 {
+      c = c + 32;
+    }
+    if c != expected.get(i).unwrap_or(257) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+pub fn authenticate_bearer(config: &AuthConfig, authorization: Option<Bytes>, now: Int) -> Result<String, AuthFailure>
+  intent "Verify one Bearer token for the configured audience and return its subject. Every failure is the same Unauthorized."
+  requires none
+  ensures none
+  effects none
+{
+  let value = authorization.ok_or(AuthFailure.Unauthorized)?;
+  if value.byte_len() < 8 {
+    return Err(AuthFailure.Unauthorized);
+  }
+  let prefix = value.slice(0, 7).unwrap_or(Bytes.new());
+  if !bearer_scheme(&prefix) {
+    return Err(AuthFailure.Unauthorized);
+  }
+  let token = value.slice(7, value.byte_len()).unwrap_or(Bytes.new());
+  return match web.verify_bearer(&config.key, &"sigil-atlas-dns", &token, now) {
+    Ok(identity) => Ok(identity.subject()),
+    Err(_) => Err(AuthFailure.Unauthorized),
+  };
+}
+
+fn hex_digit(b: Int) -> Int
+  intent "Return the value of a lowercase hex digit or -1."
+  requires none
+  ensures none
+  effects none
+{
+  if b >= 48 && b <= 57 {
+    return b - 48;
+  }
+  if b >= 97 && b <= 102 {
+    return b - 87;
+  }
+  return 0 - 1;
+}
+
+pub fn decode_key(value: &Bytes) -> Option<Secret>
+  intent "Decode exactly 32 bytes of lowercase hexadecimal."
+  requires none
+  ensures none
+  effects none
+{
+  if value.byte_len() != 64 {
+    return None;
+  }
+  let mut decoded = Bytes.new();
+  let mut i = 0;
+  while i < 64 {
+    let hi = hex_digit(value.get(i).unwrap_or(0));
+    let lo = hex_digit(value.get(i + 1).unwrap_or(0));
+    if hi < 0 || lo < 0 {
+      return None;
+    }
+    decoded.push(hi * 16 + lo);
+    i = i + 2;
+  }
+  return Some(Secret.from_bytes(decoded));
+}
+
+pub fn authorize(config: &AuthConfig, subject: &String, action: &Action) -> Result<Role, AuthFailure>
+  intent "Authorize an authenticated subject for an action. A subject without a role, or whose role lacks the action, is Forbidden."
+  requires none
+  ensures none
+  effects none
+{
+  let role = role_of(&config, &subject).ok_or(AuthFailure.Forbidden)?;
+  if permits(&role, &action) {
+    return Ok(role);
+  }
+  return Err(AuthFailure.Forbidden);
+}

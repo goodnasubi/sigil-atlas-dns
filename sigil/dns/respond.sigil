@@ -463,3 +463,32 @@ pub fn respond(s: &Store, q: &Message, internal_ok: Bool) -> Message
   }
   return build(&q, outcome / 2, outcome % 2 == 1, 0, answers, authority, additional);
 }
+
+// REFUSED の理由（メトリクスのラベル）: ゾーン転送は axfr、ゾーンの外は out_of_zone、許可外への内部ゾーンは acl。それ以外（クラスの違いなど）は out_of_zone に含める。
+pub fn refusal_reason(s: &Store, q: &Message, internal_ok: Bool) -> String
+  intent "REFUSED の理由を返す（axfr・out_of_zone・acl）"
+  requires none
+  ensures none
+  effects none
+{
+  match q.questions.get(0) {
+    Some(question) => {
+      if question.qtype == 251 || question.qtype == 252 {
+        return "axfr";
+      }
+      let zi = find_zone(&s, &question.name);
+      if zi >= 0 {
+        match s.zones.get(zi) {
+          Some(z) => {
+            if is_internal(&z.kind) && !internal_ok {
+              return "acl";
+            }
+          }
+          None => {}
+        }
+      }
+    }
+    None => {}
+  }
+  return "out_of_zone";
+}
