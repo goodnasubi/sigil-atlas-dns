@@ -40,6 +40,7 @@ use dns.qlog.qname_text;
 use dns.server.Server;
 use dns.server.ServerConfig;
 use dns.server.default_config;
+use dns.server.ports_free;
 use dns.server.serve_server;
 use dns.server.server_new;
 use dns.telemetry.Field;
@@ -380,6 +381,12 @@ fn run_inner(db_path: &String, auth_config: AuthConfig, cfg: ServerConfig, admin
   let admin = new_admin_state(persist, srv.clone(), auth_config);
   let shared = SyncShared.new(Lock.new(admin));
   let tel = SyncShared.new(srv.tel.clone());
+  // DNS の待ち受けは、起動の条件。開けなければ（ポートの使用中・権限不足）、管理 API も送出も始めず、非ゼロで終わる。
+  let free = ports_free(&cfg);
+  if free != 0 {
+    note_log(&srv.tel, now_ms(), Level.Error, &"dns_bind_failed", &List.new());
+    return Err(0 - free + 4);
+  }
   match net.listen(&"127.0.0.1", admin_port, 128) {
     Ok(listener) => {
       let code = task.roots(8, |group| {

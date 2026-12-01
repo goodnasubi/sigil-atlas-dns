@@ -591,6 +591,23 @@ pub fn serve_server(cfg: &ServerConfig, srv: &Server, udp_budget: Int, tcp_budge
   });
 }
 
+// 待ち受けのポートを開けるか（開いて、すぐ閉じる）。起動側が、開けない（使用中・権限不足）ときに、他の部品を始める前に失敗できるようにする。
+// 戻り値は 0（開ける）、UDP が開けなければ -2、TCP が開けなければ -3。
+pub fn ports_free(cfg: &ServerConfig) -> Int
+  intent "UDP・TCP の待ち受けのポートが開けるかを調べる"
+  requires none
+  ensures none
+  effects net.server
+{
+  return match bind_udp(&cfg) {
+    Ok(sock) => match bind_tcp(&cfg) {
+      Ok(l) => 0,
+      Err(e) => 0 - 3,
+    },
+    Err(e) => 0 - 2,
+  };
+}
+
 // 設定どおりに UDP・TCP の両方を待ち受け、止まらずに応答し続ける。戻るのは、設定が不正（-1）・待ち受けに失敗（-2）のときだけ。
 pub fn serve(cfg: &ServerConfig, store: &Store) -> Int
   intent "設定どおりに UDP・TCP を待ち受け、応答し続ける"

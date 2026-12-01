@@ -116,6 +116,25 @@ def main():
         expect(dns_query(a.dns_port, "api.example.org") == (0, 1), "強制終了のあと、再起動で復元して答える")
         _, after = call(a.admin_port, "GET", "/api/v1/zones/example.org/zonefile", viewer)
         expect(before == after, "再起動の前後でゾーンファイルが同じ")
+        # DNS のポートが使用中なら、起動に失敗して、管理 API だけが生きた状態で居座らずに終わる。
+        # Sigil の main の戻り値は標準出力に出るだけで、プロセスの終了状態にはならないため、終わったことと、出力が非ゼロの値であることを確かめる。
+        dup = Atlas(exe, os.path.join(db, "data2"), a.dns_port, free_port())
+        env = dict(os.environ, ATLAS_BEARER_KEY_HEX=KEY.hex(), ATLAS_DNS_PORT=str(dup.dns_port), ATLAS_ADMIN_PORT=str(dup.admin_port), ATLAS_ARGUS_PORT=str(free_port()))
+        p2 = subprocess.Popen([exe, "[%s,--role,u%s,operator]" % (dup.db, OP_ID.hex())], env=env, stdout=subprocess.PIPE)
+        try:
+            out, _ = p2.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            p2.kill()
+            a.kill()
+            raise SystemExit("FAIL: DNS のポートが使用中でも終了しなかった")
+        code = out.decode().strip().splitlines()[-1] if out.strip() else ""
+        expect(code.isdigit() and int(code) != 0, "DNS のポートが使用中なら、起動に失敗して終わる（出力 %s）" % code)
+        try:
+            socket.create_connection(("127.0.0.1", dup.admin_port), timeout=0.5).close()
+            alive = True
+        except OSError:
+            alive = False
+        expect(not alive, "起動に失敗したプロセスの管理 API は待ち受けていない")
         a.kill()
     print("ALL OK")
 

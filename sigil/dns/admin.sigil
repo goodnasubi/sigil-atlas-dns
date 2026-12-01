@@ -335,7 +335,11 @@ fn origin_of(text: &String) -> Option<Bytes>
   if text == "" || text == "." {
     return None;
   }
-  return from_dotted(&text).ok();
+  // 保存先の主キーとゾーンのモデルは小文字の起点で持つので、ここで小文字にそろえる（大文字を含むパスでも同じゾーンを指す）。
+  return match from_dotted(&text) {
+    Ok(wire) => Some(lower_bytes(&wire)),
+    Err(e) => None,
+  };
 }
 
 fn zone_index(s: &Store, origin: &Bytes) -> Int

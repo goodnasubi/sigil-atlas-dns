@@ -333,6 +333,13 @@ fn crud_case(st: &mut AdminState) -> Result<Int, Int>
   if !status_is(&call(&mut st, &"PUT", &z, &op, &exported, now_ms), 200) {
     return Err(73);
   }
+  // 起点に大文字を含むパスでも、同じゾーンを指す（永続化側の検索も小文字の起点で行う）。
+  if !status_is(&call(&mut st, &"GET", &"/api/v1/zones/Example.ORG/records", &op, &"", now_ms), 200) {
+    return Err(103);
+  }
+  if !status_is(&call(&mut st, &"PUT", &"/api/v1/zones/EXAMPLE.org/default-ttl", &op, &"{\"ttl\":300}", now_ms), 200) {
+    return Err(104);
+  }
   // 応答は、変更の直後から DNS に反映される。
   let (rc0, an0) = dns_rcode_and_answers(&st, &"www.example.org", 1);
   if rc0 != 0 || an0 != 1 {
