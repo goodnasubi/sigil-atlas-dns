@@ -1,0 +1,856 @@
+// ゾーン・レコードの永続化（ADR 0073 決定 3、第 4 段）。真実の源泉は sigil-db（ADR 0045）で、変更は ACID トランザクションで記録する。
+// 起動時に `load_all` でメモリのストアへ読み込み、問い合わせはメモリから答える。ゾーンファイルは取り込み・書き出しの形式にとどめる。
+//
+// 表（すべて主キーが先頭の列）:
+//   dns_zones   (origin bytes, kind int, default_ttl int, next_id int, created_at int, updated_at int)
+//   dns_records (key bytes, owner bytes, rtype int, ttl int, rdlen int)        key = 起点（ワイヤー形式）＋ ID（4 バイト）
+//   dns_rdata   (key bytes, chunk bytes)                                       key = レコードの key ＋ 部分番号（4 バイト）
+// 起点のワイヤー形式は 0 バイトで終わる（自己区切り）ので、「起点＋ID」の範囲走査はそのゾーンのレコードだけに当たる。
+// RDATA は非圧縮のワイヤー形式で 3,000 バイトごとに分けて持つ（1 行の上限に収めるため）。
+// レコードの値そのものはログに出さない。ここはログを持たない（出す側が決める）。
+
+module dns.persist
+  targets server
+  trust none
+
+use db.database.Database;
+use db.database.Tx;
+use db.database.begin_tx;
+use db.database.close_database;
+use db.database.open_database;
+use db.database.tx_commit;
+use db.database.tx_rollback;
+use db.error.DbError;
+use db.error.error_kind_name;
+use db.relation.ScanOrder;
+use db.relation.column;
+use db.relation.rel_create_table;
+use db.relation.rel_delete;
+use db.relation.rel_get;
+use db.relation.rel_insert;
+use db.relation.rel_replace;
+use db.relation.rel_scan;
+use db.relation.rel_table_exists;
+use db.types.Value;
+use db.types.tag_bytes;
+use db.types.tag_int;
+use dns.decode.decode_rdata;
+use dns.encode.rdata_bytes;
+use dns.types.RData;
+use dns.types.rdata_type;
+use dns.zone.Store;
+use dns.zone.Zone;
+use dns.zone.ZoneError;
+use dns.zone.ZoneKind;
+use dns.zone.store_add_zone;
+use dns.zone.store_new;
+use dns.zone.zone_add;
+use dns.zone.zone_new;
+use dns.zone.zone_records;
+
+pub enum PersistError {
+  // sigil-db の失敗（種別の名前）。
+  Db(String),
+  // 確定したか不明（CommitUnknown）。この後、このハンドルでは新しい処理をしない。再起動して調べる。
+  CommitUnknown,
+  Stopped,
+  // 保存した内容が読めない・矛盾している。
+  Corrupt,
+  NotFound,
+  Exists,
+  Zone(ZoneError),
+}
+
+pub struct PersistStore {
+  database: Database,
+  stopped: Bool,
+}
+
+// 保存した 1 つのレコード（ID は、そのゾーンの中で単調増加）。
+pub struct StoredRecord {
+  id: Int,
+  owner: Bytes,
+  ttl: Int,
+  rdata: RData,
+}
+
+fn chunk_size() -> Int
+  intent "RDATA の部分の大きさ（バイト）"
+  requires none
+  ensures result == 3000
+  effects none
+{
+  return 3000;
+}
+
+fn map_db_error(error: &DbError) -> PersistError
+  intent "sigil-db の失敗を写す"
+  requires none
+  ensures none
+  effects none
+{
+  return match error {
+    DbError.CommitUnknown(_) => PersistError.CommitUnknown,
+    _ => PersistError.Db(error_kind_name(&error)),
+  };
+}
+
+pub fn persist_error_name(e: &PersistError) -> String
+  intent "失敗の種類の固定の名前"
+  requires none
+  ensures none
+  effects none
+{
+  return match e {
+    PersistError.Db(_) => "db",
+    PersistError.CommitUnknown => "commit_unknown",
+    PersistError.Stopped => "stopped",
+    PersistError.Corrupt => "corrupt",
+    PersistError.NotFound => "not_found",
+    PersistError.Exists => "exists",
+    PersistError.Zone(_) => "zone",
+  };
+}
+
+fn int_at(row: &List<Value>, index: Int) -> Result<Int, PersistError>
+  intent "整数の列を読む"
+  requires none
+  ensures none
+  effects none
+{
+  return match row.get(index) {
+    Some(Value.IntVal(v)) => Ok(v + 0),
+    _ => Err(PersistError.Corrupt),
+  };
+}
+
+fn bytes_at(row: &List<Value>, index: Int) -> Result<Bytes, PersistError>
+  intent "バイト列の列を読む"
+  requires none
+  ensures none
+  effects none
+{
+  return match row.get(index) {
+    Some(Value.BytesVal(v)) => Ok(v.clone()),
+    _ => Err(PersistError.Corrupt),
+  };
+}
+
+fn record_key(origin: &Bytes, id: Int) -> Bytes
+  intent "レコードの主キー（起点＋ ID の 4 バイト）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut key = origin.clone();
+  key.push_u32_be(id);
+  return key;
+}
+
+fn chunk_key(origin: &Bytes, id: Int, part: Int) -> Bytes
+  intent "RDATA の部分の主キー（レコードの key ＋ 部分番号）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut key = record_key(&origin, id);
+  key.push_u32_be(part);
+  return key;
+}
+
+fn kind_code(kind: &ZoneKind) -> Int
+  intent "ゾーンの種別の保存用の番号"
+  requires none
+  ensures none
+  effects none
+{
+  return match kind {
+    ZoneKind.Public => 0,
+    ZoneKind.Internal => 1,
+  };
+}
+
+fn kind_of(code: Int) -> Result<ZoneKind, PersistError>
+  intent "保存用の番号からゾーンの種別を戻す"
+  requires none
+  ensures none
+  effects none
+{
+  if code == 0 {
+    return Ok(ZoneKind.Public);
+  }
+  if code == 1 {
+    return Ok(ZoneKind.Internal);
+  }
+  return Err(PersistError.Corrupt);
+}
+
+fn commit_tx(database: &mut Database, tx: &mut Tx) -> Result<Bool, PersistError>
+  intent "コミットする。失敗したら巻き戻す"
+  requires none
+  ensures none
+  effects fs
+{
+  match tx_commit(&mut tx, &mut database) {
+    Ok(_) => {
+      return Ok(true);
+    }
+    Err(error) => {
+      if !database.is_poisoned {
+        let _ = tx_rollback(&mut tx, &mut database);
+      }
+      return Err(map_db_error(&error));
+    }
+  }
+}
+
+fn finish_tx(store: &mut PersistStore, tx: &mut Tx) -> Result<Bool, PersistError>
+  intent "コミットし、結果が不明（CommitUnknown）なら以後の処理を止める"
+  requires none
+  ensures none
+  effects fs
+{
+  match commit_tx(&mut store.database, &mut tx) {
+    Ok(_) => {
+      return Ok(true);
+    }
+    Err(e) => {
+      match e {
+        PersistError.CommitUnknown => {
+          store.stopped = true;
+        }
+        _ => {}
+      }
+      return Err(e);
+    }
+  }
+}
+
+fn init_schema(database: &Database, tx: &mut Tx) -> Result<Bool, PersistError>
+  intent "表がなければ作る"
+  requires none
+  ensures none
+  effects fs
+{
+  if !rel_table_exists(&database, &mut tx, &"dns_zones").map_err(|e| map_db_error(&e))? {
+    let mut cols = List.new();
+    cols.push(column("origin", tag_bytes()));
+    cols.push(column("kind", tag_int()));
+    cols.push(column("default_ttl", tag_int()));
+    cols.push(column("next_id", tag_int()));
+    cols.push(column("created_at", tag_int()));
+    cols.push(column("updated_at", tag_int()));
+    let _ = rel_create_table(&database, &mut tx, &"dns_zones", &cols, &"origin").map_err(|e| map_db_error(&e))?;
+  }
+  if !rel_table_exists(&database, &mut tx, &"dns_records").map_err(|e| map_db_error(&e))? {
+    let mut cols = List.new();
+    cols.push(column("key", tag_bytes()));
+    cols.push(column("owner", tag_bytes()));
+    cols.push(column("rtype", tag_int()));
+    cols.push(column("ttl", tag_int()));
+    cols.push(column("rdlen", tag_int()));
+    let _ = rel_create_table(&database, &mut tx, &"dns_records", &cols, &"key").map_err(|e| map_db_error(&e))?;
+  }
+  if !rel_table_exists(&database, &mut tx, &"dns_rdata").map_err(|e| map_db_error(&e))? {
+    let mut cols = List.new();
+    cols.push(column("key", tag_bytes()));
+    cols.push(column("chunk", tag_bytes()));
+    let _ = rel_create_table(&database, &mut tx, &"dns_rdata", &cols, &"key").map_err(|e| map_db_error(&e))?;
+  }
+  return Ok(true);
+}
+
+// データベースを開く（なければ作る）。排他で開き、同じディレクトリを同時に 2 つは開けない。
+pub fn open_store(dir: String, db_id: Bytes) -> Result<PersistStore, PersistError>
+  intent "sigil-db を開き、表を用意する"
+  requires db_id.byte_len() == 16
+  ensures none
+  effects fs
+{
+  let mut database = open_database(dir, db_id).map_err(|e| map_db_error(&e))?;
+  let mut tx = begin_tx(&mut database).map_err(|e| map_db_error(&e))?;
+  match init_schema(&database, &mut tx) {
+    Ok(_) => {
+      commit_tx(&mut database, &mut tx)?;
+      return Ok(PersistStore { database: database, stopped: false });
+    }
+    Err(error) => {
+      let _ = tx_rollback(&mut tx, &mut database);
+      let _ = close_database(database);
+      return Err(error);
+    }
+  }
+}
+
+pub fn close_store(store: PersistStore) -> Result<Bool, PersistError>
+  intent "データベースを閉じてロックを返す"
+  requires none
+  ensures none
+  effects fs
+{
+  let _ = close_database(store.database).map_err(|e| map_db_error(&e))?;
+  return Ok(true);
+}
+
+// 1 つのレコードの行（と RDATA の部分）を書く。ID はゾーンの next_id から呼び出し側が決める。
+fn write_record(database: &Database, tx: &mut Tx, origin: &Bytes, id: Int, owner: &Bytes, ttl: Int, rdata: &RData) -> Result<Bool, PersistError>
+  intent "レコードを 1 つ書く（行と RDATA の部分）"
+  requires none
+  ensures none
+  effects fs
+{
+  let wire = rdata_bytes(&rdata).map_err(|e| PersistError.Zone(ZoneError.BadValue))?;
+  let mut row = List.new();
+  row.push(Value.BytesVal(record_key(&origin, id)));
+  row.push(Value.BytesVal(owner.clone()));
+  row.push(Value.IntVal(rdata_type(&rdata)));
+  row.push(Value.IntVal(ttl));
+  row.push(Value.IntVal(wire.byte_len()));
+  let _ = rel_insert(&database, &mut tx, &"dns_records", &row).map_err(|e| map_db_error(&e))?;
+  let limit = chunk_size();
+  let mut offset = 0;
+  let mut part = 0;
+  while offset < wire.byte_len() {
+    let mut end = offset + limit;
+    if end > wire.byte_len() {
+      end = wire.byte_len();
+    }
+    let piece = wire.slice(offset, end).map_err(|e| PersistError.Corrupt)?;
+    let mut crow = List.new();
+    crow.push(Value.BytesVal(chunk_key(&origin, id, part)));
+    crow.push(Value.BytesVal(piece));
+    let _ = rel_insert(&database, &mut tx, &"dns_rdata", &crow).map_err(|e| map_db_error(&e))?;
+    offset = end;
+    part = part + 1;
+  }
+  return Ok(true);
+}
+
+// 1 つのレコードの行と RDATA の部分を消す。
+fn erase_record(database: &Database, tx: &mut Tx, origin: &Bytes, id: Int, rdlen: Int) -> Result<Bool, PersistError>
+  intent "レコードを 1 つ消す（行と RDATA の部分）"
+  requires none
+  ensures none
+  effects fs
+{
+  let _ = rel_delete(&database, &mut tx, &"dns_records", &Value.BytesVal(record_key(&origin, id))).map_err(|e| map_db_error(&e))?;
+  let limit = chunk_size();
+  let parts = (rdlen + limit - 1) / limit;
+  let mut part = 0;
+  while part < parts {
+    let _ = rel_delete(&database, &mut tx, &"dns_rdata", &Value.BytesVal(chunk_key(&origin, id, part))).map_err(|e| map_db_error(&e))?;
+    part = part + 1;
+  }
+  return Ok(true);
+}
+
+// ゾーンの全レコードの行を、ID の昇順に返す。
+fn scan_records(database: &Database, tx: &mut Tx, origin: &Bytes) -> Result<List<List<Value>>, PersistError>
+  intent "ゾーンのレコードの行を ID の昇順で読む"
+  requires none
+  ensures none
+  effects fs
+{
+  let lo = Some(Value.BytesVal(record_key(&origin, 0)));
+  let hi = Some(Value.BytesVal(record_key(&origin, 4294967295)));
+  return rel_scan(&database, &mut tx, &"dns_records", &lo, &hi, &ScanOrder.Asc, 0 - 1).map_err(|e| map_db_error(&e));
+}
+
+// 行 1 つから StoredRecord を復元する（RDATA の部分を集める）。
+fn read_record(database: &Database, tx: &mut Tx, origin: &Bytes, row: &List<Value>) -> Result<StoredRecord, PersistError>
+  intent "レコードの行と RDATA の部分から StoredRecord を復元する"
+  requires none
+  ensures none
+  effects fs
+{
+  let key = bytes_at(&row, 0)?;
+  let olen = origin.byte_len();
+  if key.byte_len() != olen + 4 {
+    return Err(PersistError.Corrupt);
+  }
+  let id = key.get(olen).unwrap_or(0) * 16777216 + key.get(olen + 1).unwrap_or(0) * 65536 + key.get(olen + 2).unwrap_or(0) * 256 + key.get(olen + 3).unwrap_or(0);
+  let owner = bytes_at(&row, 1)?;
+  let rtype = int_at(&row, 2)?;
+  let ttl = int_at(&row, 3)?;
+  let rdlen = int_at(&row, 4)?;
+  if rdlen < 0 || rdlen > 65535 {
+    return Err(PersistError.Corrupt);
+  }
+  let limit = chunk_size();
+  let parts = (rdlen + limit - 1) / limit;
+  let mut wire = Bytes.new();
+  let mut part = 0;
+  while part < parts {
+    let crow = need_row(&database, &mut tx, &"dns_rdata", &Value.BytesVal(chunk_key(&origin, id, part)), true)?;
+    wire.extend(&bytes_at(&crow, 1)?);
+    part = part + 1;
+  }
+  if wire.byte_len() != rdlen {
+    return Err(PersistError.Corrupt);
+  }
+  let rdata = decode_rdata(rtype, &wire).map_err(|e| PersistError.Corrupt)?;
+  return Ok(StoredRecord { id: id, owner: owner, ttl: ttl, rdata: rdata });
+}
+
+fn need_row(database: &Database, tx: &mut Tx, table: &String, key: &Value, corrupt: Bool) -> Result<List<Value>, PersistError>
+  intent "必須の行を読む。なければ NotFound（corrupt が真なら Corrupt）"
+  requires none
+  ensures none
+  effects fs
+{
+  return match rel_get(&database, &mut tx, &table, &key) {
+    Ok(Some(row)) => Ok(row),
+    Ok(None) => match corrupt {
+      true => Err(PersistError.Corrupt),
+      false => Err(PersistError.NotFound),
+    },
+    Err(e) => Err(map_db_error(&e)),
+  };
+}
+
+fn zone_row(z: &Zone, next_id: Int, created: Int, updated: Int) -> List<Value>
+  intent "ゾーンの行を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut row = List.new();
+  row.push(Value.BytesVal(z.origin.clone()));
+  row.push(Value.IntVal(kind_code(&z.kind)));
+  row.push(Value.IntVal(z.default_ttl));
+  row.push(Value.IntVal(next_id));
+  row.push(Value.IntVal(created));
+  row.push(Value.IntVal(updated));
+  return row;
+}
+
+// 起動時に、保存したゾーン・レコードをすべてメモリのストアへ読み込む。上限（ゾーン 64・レコード 10,000）と整合の検査は
+// メモリのモデル（zone_add・store_add_zone）がそのまま行う。読めない・矛盾する内容は Corrupt。
+pub fn load_all(store: &mut PersistStore) -> Result<Store, PersistError>
+  intent "保存したゾーン・レコードをメモリのストアに読み込む"
+  requires none
+  ensures none
+  effects fs
+{
+  if store.stopped {
+    return Err(PersistError.Stopped);
+  }
+  let mut tx = begin_tx(&mut store.database).map_err(|e| map_db_error(&e))?;
+  let outcome = load_in_tx(&store.database, &mut tx);
+  let _ = tx_rollback(&mut tx, &mut store.database);
+  return outcome;
+}
+
+fn load_in_tx(database: &Database, tx: &mut Tx) -> Result<Store, PersistError>
+  intent "読み取りの中で、全ゾーンを読み込む"
+  requires none
+  ensures none
+  effects fs
+{
+  let zones = rel_scan(&database, &mut tx, &"dns_zones", &None, &None, &ScanOrder.Asc, 0 - 1).map_err(|e| map_db_error(&e))?;
+  let mut out = store_new();
+  let mut zi = 0;
+  while zi < zones.len() {
+    match zones.get(zi) {
+      Some(zrow) => {
+        let origin = bytes_at(&zrow, 0)?;
+        let kind = kind_of(int_at(&zrow, 1)?)?;
+        let ttl = int_at(&zrow, 2)?;
+        let mut z = zone_new(origin.clone(), kind, Some(ttl)).map_err(|e| PersistError.Corrupt)?;
+        let rows = scan_records(&database, &mut tx, &origin)?;
+        let mut ri = 0;
+        while ri < rows.len() {
+          match rows.get(ri) {
+            Some(row) => {
+              let rec = read_record(&database, &mut tx, &origin, &row)?;
+              zone_add(&mut z, &rec.owner, rec.ttl, rec.rdata.clone()).map_err(|e| PersistError.Corrupt)?;
+            }
+            None => {
+              return Err(PersistError.Corrupt);
+            }
+          }
+          ri = ri + 1;
+        }
+        store_add_zone(&mut out, z).map_err(|e| PersistError.Corrupt)?;
+      }
+      None => {
+        return Err(PersistError.Corrupt);
+      }
+    }
+    zi = zi + 1;
+  }
+  return Ok(out);
+}
+
+// ゾーンを新しく保存する（同じ起点があれば Exists）。ゾーンの全レコードを 1 つのトランザクションで書く。
+pub fn create_zone(store: &mut PersistStore, z: &Zone, now: Int) -> Result<Bool, PersistError>
+  intent "ゾーンとその全レコードを 1 つのトランザクションで新しく保存する"
+  requires none
+  ensures none
+  effects fs
+{
+  if store.stopped {
+    return Err(PersistError.Stopped);
+  }
+  let mut tx = begin_tx(&mut store.database).map_err(|e| map_db_error(&e))?;
+  let outcome = write_zone(&store.database, &mut tx, &z, now, false);
+  return finish_write(&mut store, &mut tx, outcome);
+}
+
+// 既存のゾーンの内容を置き換える（起点・種別は同じ）。古いレコードをすべて消して書き直す。ID は振り直す。
+pub fn replace_zone(store: &mut PersistStore, z: &Zone, now: Int) -> Result<Bool, PersistError>
+  intent "既存のゾーンの全レコードを 1 つのトランザクションで置き換える"
+  requires none
+  ensures none
+  effects fs
+{
+  if store.stopped {
+    return Err(PersistError.Stopped);
+  }
+  let mut tx = begin_tx(&mut store.database).map_err(|e| map_db_error(&e))?;
+  let outcome = write_zone(&store.database, &mut tx, &z, now, true);
+  return finish_write(&mut store, &mut tx, outcome);
+}
+
+fn finish_write(store: &mut PersistStore, tx: &mut Tx, outcome: Result<Bool, PersistError>) -> Result<Bool, PersistError>
+  intent "書き込みの結果に従い、コミットか巻き戻しをする"
+  requires none
+  ensures none
+  effects fs
+{
+  match outcome {
+    Ok(_) => {
+      return finish_tx(&mut store, &mut tx);
+    }
+    Err(e) => {
+      let _ = tx_rollback(&mut tx, &mut store.database);
+      return Err(e);
+    }
+  }
+}
+
+fn write_zone(database: &Database, tx: &mut Tx, z: &Zone, now: Int, replace: Bool) -> Result<Bool, PersistError>
+  intent "ゾーンの行とレコードを書く（replace なら先に古いレコードを消す）"
+  requires none
+  ensures none
+  effects fs
+{
+  let existing = rel_get(&database, &mut tx, &"dns_zones", &Value.BytesVal(z.origin.clone())).map_err(|e| map_db_error(&e))?;
+  let mut created = now;
+  let had = existing.is_some();
+  match existing {
+    Some(row) => {
+      if !replace {
+        return Err(PersistError.Exists);
+      }
+      created = int_at(&row, 4)?;
+      erase_all_records(&database, &mut tx, &z.origin)?;
+    }
+    None => {
+      if replace {
+        return Err(PersistError.NotFound);
+      }
+    }
+  }
+  let all = zone_records(&z);
+  let mut i = 0;
+  while i < all.len() {
+    match all.get(i) {
+      Some(item) => {
+        let (owner, ttl, rd) = item.clone();
+        write_record(&database, &mut tx, &z.origin, i + 1, &owner, ttl, &rd)?;
+      }
+      None => {
+        return Err(PersistError.Corrupt);
+      }
+    }
+    i = i + 1;
+  }
+  let row = zone_row(&z, all.len() + 1, created, now);
+  if had {
+    let _ = rel_replace(&database, &mut tx, &"dns_zones", &row).map_err(|e| map_db_error(&e))?;
+  } else {
+    let _ = rel_insert(&database, &mut tx, &"dns_zones", &row).map_err(|e| map_db_error(&e))?;
+  }
+  return Ok(true);
+}
+
+fn erase_all_records(database: &Database, tx: &mut Tx, origin: &Bytes) -> Result<Bool, PersistError>
+  intent "ゾーンの全レコードの行と RDATA の部分を消す"
+  requires none
+  ensures none
+  effects fs
+{
+  let rows = scan_records(&database, &mut tx, &origin)?;
+  let mut i = 0;
+  while i < rows.len() {
+    match rows.get(i) {
+      Some(row) => {
+        let key = bytes_at(&row, 0)?;
+        let olen = origin.byte_len();
+        if key.byte_len() != olen + 4 {
+          return Err(PersistError.Corrupt);
+        }
+        let id = key.get(olen).unwrap_or(0) * 16777216 + key.get(olen + 1).unwrap_or(0) * 65536 + key.get(olen + 2).unwrap_or(0) * 256 + key.get(olen + 3).unwrap_or(0);
+        erase_record(&database, &mut tx, &origin, id, int_at(&row, 4)?)?;
+      }
+      None => {
+        return Err(PersistError.Corrupt);
+      }
+    }
+    i = i + 1;
+  }
+  return Ok(true);
+}
+
+// ゾーンを消す（レコードも）。なければ NotFound。
+pub fn delete_zone(store: &mut PersistStore, origin: &Bytes) -> Result<Bool, PersistError>
+  intent "ゾーンとその全レコードを 1 つのトランザクションで消す"
+  requires none
+  ensures none
+  effects fs
+{
+  if store.stopped {
+    return Err(PersistError.Stopped);
+  }
+  let mut tx = begin_tx(&mut store.database).map_err(|e| map_db_error(&e))?;
+  let outcome = delete_zone_in(&store.database, &mut tx, &origin);
+  return finish_write(&mut store, &mut tx, outcome);
+}
+
+fn delete_zone_in(database: &Database, tx: &mut Tx, origin: &Bytes) -> Result<Bool, PersistError>
+  intent "トランザクションの中でゾーンを消す"
+  requires none
+  ensures none
+  effects fs
+{
+  let existing = rel_get(&database, &mut tx, &"dns_zones", &Value.BytesVal(origin.clone())).map_err(|e| map_db_error(&e))?;
+  if existing.is_none() {
+    return Err(PersistError.NotFound);
+  }
+  erase_all_records(&database, &mut tx, &origin)?;
+  let _ = rel_delete(&database, &mut tx, &"dns_zones", &Value.BytesVal(origin.clone())).map_err(|e| map_db_error(&e))?;
+  return Ok(true);
+}
+
+// ゾーンの既定の TTL を変える。
+pub fn set_default_ttl(store: &mut PersistStore, origin: &Bytes, ttl: Int, now: Int) -> Result<Bool, PersistError>
+  intent "ゾーンの既定の TTL を保存する"
+  requires none
+  ensures none
+  effects fs
+{
+  if store.stopped {
+    return Err(PersistError.Stopped);
+  }
+  let mut tx = begin_tx(&mut store.database).map_err(|e| map_db_error(&e))?;
+  let outcome = set_ttl_in(&store.database, &mut tx, &origin, ttl, now);
+  return finish_write(&mut store, &mut tx, outcome);
+}
+
+fn set_ttl_in(database: &Database, tx: &mut Tx, origin: &Bytes, ttl: Int, now: Int) -> Result<Bool, PersistError>
+  intent "トランザクションの中で既定の TTL を書き換える"
+  requires none
+  ensures none
+  effects fs
+{
+  let row = need_row(&database, &mut tx, &"dns_zones", &Value.BytesVal(origin.clone()), false)?;
+  let mut next = List.new();
+  next.push(Value.BytesVal(origin.clone()));
+  next.push(Value.IntVal(int_at(&row, 1)?));
+  next.push(Value.IntVal(ttl));
+  next.push(Value.IntVal(int_at(&row, 3)?));
+  next.push(Value.IntVal(int_at(&row, 4)?));
+  next.push(Value.IntVal(now));
+  let _ = rel_replace(&database, &mut tx, &"dns_zones", &next).map_err(|e| map_db_error(&e))?;
+  return Ok(true);
+}
+
+// レコードを 1 つ足す。新しい ID を返す。メモリのモデルで検査した後に呼ぶ。
+pub fn add_record(store: &mut PersistStore, origin: &Bytes, owner: &Bytes, ttl: Int, rdata: &RData, now: Int) -> Result<Int, PersistError>
+  intent "レコードを 1 つ保存し、新しい ID を返す"
+  requires none
+  ensures none
+  effects fs
+{
+  if store.stopped {
+    return Err(PersistError.Stopped);
+  }
+  let mut tx = begin_tx(&mut store.database).map_err(|e| map_db_error(&e))?;
+  let outcome = add_record_in(&store.database, &mut tx, &origin, &owner, ttl, &rdata, now);
+  match outcome {
+    Ok(id) => {
+      return match finish_tx(&mut store, &mut tx) {
+        Ok(_) => Ok(id),
+        Err(e) => Err(e),
+      };
+    }
+    Err(e) => {
+      let _ = tx_rollback(&mut tx, &mut store.database);
+      return Err(e);
+    }
+  }
+}
+
+fn add_record_in(database: &Database, tx: &mut Tx, origin: &Bytes, owner: &Bytes, ttl: Int, rdata: &RData, now: Int) -> Result<Int, PersistError>
+  intent "トランザクションの中でレコードを足し、next_id を進める"
+  requires none
+  ensures none
+  effects fs
+{
+  let row = need_row(&database, &mut tx, &"dns_zones", &Value.BytesVal(origin.clone()), false)?;
+  let id = int_at(&row, 3)?;
+  if id >= 4294967295 {
+    return Err(PersistError.Corrupt);
+  }
+  write_record(&database, &mut tx, &origin, id, &owner, ttl, &rdata)?;
+  let mut next = List.new();
+  next.push(Value.BytesVal(origin.clone()));
+  next.push(Value.IntVal(int_at(&row, 1)?));
+  next.push(Value.IntVal(int_at(&row, 2)?));
+  next.push(Value.IntVal(id + 1));
+  next.push(Value.IntVal(int_at(&row, 4)?));
+  next.push(Value.IntVal(now));
+  let _ = rel_replace(&database, &mut tx, &"dns_zones", &next).map_err(|e| map_db_error(&e))?;
+  return Ok(id);
+}
+
+// レコードを 1 つ消す。なければ NotFound。
+pub fn remove_record(store: &mut PersistStore, origin: &Bytes, id: Int, now: Int) -> Result<Bool, PersistError>
+  intent "レコードを 1 つ消す"
+  requires none
+  ensures none
+  effects fs
+{
+  if store.stopped {
+    return Err(PersistError.Stopped);
+  }
+  let mut tx = begin_tx(&mut store.database).map_err(|e| map_db_error(&e))?;
+  let outcome = remove_record_in(&store.database, &mut tx, &origin, id, now);
+  return finish_write(&mut store, &mut tx, outcome);
+}
+
+fn remove_record_in(database: &Database, tx: &mut Tx, origin: &Bytes, id: Int, now: Int) -> Result<Bool, PersistError>
+  intent "トランザクションの中でレコードを消し、ゾーンの更新時刻を進める"
+  requires none
+  ensures none
+  effects fs
+{
+  let zrow = need_row(&database, &mut tx, &"dns_zones", &Value.BytesVal(origin.clone()), false)?;
+  let row = need_row(&database, &mut tx, &"dns_records", &Value.BytesVal(record_key(&origin, id)), false)?;
+  erase_record(&database, &mut tx, &origin, id, int_at(&row, 4)?)?;
+  let mut next = List.new();
+  next.push(Value.BytesVal(origin.clone()));
+  next.push(Value.IntVal(int_at(&zrow, 1)?));
+  next.push(Value.IntVal(int_at(&zrow, 2)?));
+  next.push(Value.IntVal(int_at(&zrow, 3)?));
+  next.push(Value.IntVal(int_at(&zrow, 4)?));
+  next.push(Value.IntVal(now));
+  let _ = rel_replace(&database, &mut tx, &"dns_zones", &next).map_err(|e| map_db_error(&e))?;
+  return Ok(true);
+}
+
+// ゾーンのレコードを ID の昇順で返す。
+pub fn list_records(store: &mut PersistStore, origin: &Bytes) -> Result<List<StoredRecord>, PersistError>
+  intent "ゾーンのレコードを ID の昇順で読む"
+  requires none
+  ensures none
+  effects fs
+{
+  if store.stopped {
+    return Err(PersistError.Stopped);
+  }
+  let mut tx = begin_tx(&mut store.database).map_err(|e| map_db_error(&e))?;
+  let outcome = list_in(&store.database, &mut tx, &origin);
+  let _ = tx_rollback(&mut tx, &mut store.database);
+  return outcome;
+}
+
+fn list_in(database: &Database, tx: &mut Tx, origin: &Bytes) -> Result<List<StoredRecord>, PersistError>
+  intent "読み取りの中でゾーンのレコードを集める"
+  requires none
+  ensures none
+  effects fs
+{
+  let zrow = rel_get(&database, &mut tx, &"dns_zones", &Value.BytesVal(origin.clone())).map_err(|e| map_db_error(&e))?;
+  if zrow.is_none() {
+    return Err(PersistError.NotFound);
+  }
+  let rows = scan_records(&database, &mut tx, &origin)?;
+  let mut out = List.new();
+  let mut i = 0;
+  while i < rows.len() {
+    match rows.get(i) {
+      Some(row) => {
+        out.push(read_record(&database, &mut tx, &origin, &row)?);
+      }
+      None => {
+        return Err(PersistError.Corrupt);
+      }
+    }
+    i = i + 1;
+  }
+  return Ok(out);
+}
+
+// レコードを 1 つ読む。なければ NotFound。
+pub fn get_record(store: &mut PersistStore, origin: &Bytes, id: Int) -> Result<StoredRecord, PersistError>
+  intent "ゾーンのレコードを ID で 1 つ読む"
+  requires none
+  ensures none
+  effects fs
+{
+  if store.stopped {
+    return Err(PersistError.Stopped);
+  }
+  let mut tx = begin_tx(&mut store.database).map_err(|e| map_db_error(&e))?;
+  let outcome = get_in(&store.database, &mut tx, &origin, id);
+  let _ = tx_rollback(&mut tx, &mut store.database);
+  return outcome;
+}
+
+fn get_in(database: &Database, tx: &mut Tx, origin: &Bytes, id: Int) -> Result<StoredRecord, PersistError>
+  intent "読み取りの中でレコードを 1 つ読む"
+  requires none
+  ensures none
+  effects fs
+{
+  let row = need_row(&database, &mut tx, &"dns_records", &Value.BytesVal(record_key(&origin, id)), false)?;
+  return read_record(&database, &mut tx, &origin, &row);
+}
+
+// レコードを置き換える（ID は変えない）。古い行と RDATA の部分を消し、新しい内容を同じ ID で書く。1 つのトランザクション。
+pub fn replace_record(store: &mut PersistStore, origin: &Bytes, id: Int, owner: &Bytes, ttl: Int, rdata: &RData, now: Int) -> Result<Bool, PersistError>
+  intent "レコードを同じ ID のまま置き換える"
+  requires none
+  ensures none
+  effects fs
+{
+  if store.stopped {
+    return Err(PersistError.Stopped);
+  }
+  let mut tx = begin_tx(&mut store.database).map_err(|e| map_db_error(&e))?;
+  let outcome = replace_record_in(&store.database, &mut tx, &origin, id, &owner, ttl, &rdata, now);
+  return finish_write(&mut store, &mut tx, outcome);
+}
+
+fn replace_record_in(database: &Database, tx: &mut Tx, origin: &Bytes, id: Int, owner: &Bytes, ttl: Int, rdata: &RData, now: Int) -> Result<Bool, PersistError>
+  intent "トランザクションの中でレコードを置き換え、ゾーンの更新時刻を進める"
+  requires none
+  ensures none
+  effects fs
+{
+  let zrow = need_row(&database, &mut tx, &"dns_zones", &Value.BytesVal(origin.clone()), false)?;
+  let row = need_row(&database, &mut tx, &"dns_records", &Value.BytesVal(record_key(&origin, id)), false)?;
+  erase_record(&database, &mut tx, &origin, id, int_at(&row, 4)?)?;
+  write_record(&database, &mut tx, &origin, id, &owner, ttl, &rdata)?;
+  let mut next = List.new();
+  next.push(Value.BytesVal(origin.clone()));
+  next.push(Value.IntVal(int_at(&zrow, 1)?));
+  next.push(Value.IntVal(int_at(&zrow, 2)?));
+  next.push(Value.IntVal(int_at(&zrow, 3)?));
+  next.push(Value.IntVal(int_at(&zrow, 4)?));
+  next.push(Value.IntVal(now));
+  let _ = rel_replace(&database, &mut tx, &"dns_zones", &next).map_err(|e| map_db_error(&e))?;
+  return Ok(true);
+}

@@ -1,0 +1,676 @@
+// 第 4 段の管理 API の試験（ADR 0073 決定 6・決定 7 第 4 段）。
+// 認証否定（未認証 401・権限不足 403・audience 不一致・期限切れ・鍵違いの拒否）、ゾーン・レコードの作成・変更・削除、
+// ゾーンファイルの取り込み・書き出し、状態の照会、上限（ゾーン 64・取り込み 4 MiB）、再起動後の復元、ログの内容。
+// `run` は 0 か、最初に落ちた番号を返す。保存先は環境変数 ATLAS_TEST_DB の下。
+
+module dnstest.admintest
+  targets server
+  trust none
+
+use dns.admin.AdminResponse;
+use dns.admin.AdminState;
+use dns.admin.handle;
+use dns.admin.into_persist;
+use dns.admin.new_admin_request;
+use dns.admin.new_admin_state;
+use dns.auth.Role;
+use dns.auth.new_auth_config;
+use dns.auth.role_entry;
+use dns.name.from_dotted;
+use dns.persist.close_store;
+use dns.persist.load_all;
+use dns.persist.open_store;
+use dns.respond.respond;
+use dns.server.default_config;
+use dns.server.server_new;
+use dns.telemetry.batch_wire;
+use dns.telemetry.hub_snapshot;
+use dns.types.new_header;
+use dns.types.new_message;
+use dns.types.new_question;
+use rune_auth.issue_access_token;
+use rune_auth.user_subject;
+
+pub fn key() -> Secret
+  intent "試験用の鍵（audience sigil-atlas-dns 用）"
+  requires none
+  ensures none
+  effects none
+{
+  return Secret.from_bytes("01234567890123456789012345678901".as_bytes());
+}
+
+fn other_key() -> Secret
+  intent "別の鍵"
+  requires none
+  ensures none
+  effects none
+{
+  return Secret.from_bytes("abcdefghijklmnopqrstuvwxyz012345".as_bytes());
+}
+
+pub fn op_id() -> Bytes
+  intent "Operator の利用者 ID（16 バイト）"
+  requires none
+  ensures none
+  effects none
+{
+  return "0123456789012345".as_bytes();
+}
+
+pub fn viewer_id() -> Bytes
+  intent "Viewer の利用者 ID（16 バイト）"
+  requires none
+  ensures none
+  effects none
+{
+  return "abcdefghijklmnop".as_bytes();
+}
+
+fn nobody_id() -> Bytes
+  intent "ロールの無い利用者 ID（16 バイト）"
+  requires none
+  ensures none
+  effects none
+{
+  return "zyxwvutsrqponmlk".as_bytes();
+}
+
+fn base_dir() -> String
+  intent "保存先の親（環境変数 ATLAS_TEST_DB）"
+  requires none
+  ensures none
+  effects env
+{
+  return env.get(&"ATLAS_TEST_DB").unwrap_or("/tmp/atlas_test_db");
+}
+
+pub fn bearer(k: &Secret, audience: &String, user: &Bytes, issued: Int, life: Int) -> Option<Bytes>
+  intent "Authorization ヘッダーの値（Bearer ＋トークン）を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let token = issue_access_token(&k, &audience, &user, issued, life)?;
+  let mut v = "Bearer ".as_bytes();
+  v.extend(&token);
+  return Some(v);
+}
+
+pub fn contains(hay: &Bytes, needle: &String) -> Bool
+  intent "バイト列に文字列が含まれるか"
+  requires none
+  ensures none
+  effects none
+{
+  let n = needle.as_bytes();
+  if n.byte_len() == 0 {
+    return true;
+  }
+  let mut i = 0;
+  while i + n.byte_len() <= hay.byte_len() {
+    let mut k = 0;
+    let mut same = true;
+    while k < n.byte_len() && same {
+      if hay.get(i + k).unwrap_or(0) != n.get(k).unwrap_or(1) {
+        same = false;
+      }
+      k = k + 1;
+    }
+    if same {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn call(st: &mut AdminState, method: &String, path: &String, auth: &Option<Bytes>, body: &String, now_ms: Int) -> AdminResponse
+  intent "管理 API を 1 回呼ぶ"
+  requires none
+  ensures none
+  effects fs, task.share, task.suspend
+{
+  let r = new_admin_request(method.clone(), path.clone(), auth.clone(), body.as_bytes());
+  return handle(&mut st, &r, now_ms);
+}
+
+fn status_is(r: &AdminResponse, want: Int) -> Bool
+  intent "応答の状態コードが期待どおりか"
+  requires none
+  ensures none
+  effects none
+{
+  return r.status == want;
+}
+
+fn zone_text() -> String
+  intent "試験用の example.org のゾーンファイル"
+  requires none
+  ensures none
+  effects none
+{
+  return "$ORIGIN example.org.\n$TTL 300\n@ 3600 SOA ns1 hostmaster 1 7200 900 1209600 300\n@ NS ns1\nns1 A 192.0.2.53\nwww A 192.0.2.10\n";
+}
+
+fn tiny_zone(label: &String) -> String
+  intent "SOA と NS だけの小さなゾーンファイル（起点は label.example）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = "$ORIGIN ".as_bytes();
+  b.extend(&label.as_bytes());
+  b.extend(&".example.\n@ 3600 SOA ns hostmaster 1 7200 900 1209600 300\n@ NS ns\nns A 192.0.2.1\n".as_bytes());
+  return b.to_string_utf8().unwrap_or("");
+}
+
+fn num(n: Int) -> String
+  intent "整数の文字列"
+  requires 0 <= n
+  ensures none
+  effects none
+{
+  let mut d = Bytes.new();
+  let mut v = n;
+  if v == 0 {
+    d.push(48);
+  }
+  while v > 0 {
+    d.push(48 + v % 10);
+    v = v / 10;
+  }
+  let mut out = Bytes.new();
+  let mut k = d.byte_len();
+  while k > 0 {
+    k = k - 1;
+    out.push(d.get(k).unwrap_or(48));
+  }
+  return out.to_string_utf8().unwrap_or("0");
+}
+
+pub fn fresh_state(sub: &String) -> Result<AdminState, Int>
+  intent "空の保存先で管理 API の状態を作る（Operator・Viewer の 2 ロール）"
+  requires none
+  ensures none
+  effects env, fs
+{
+  let mut b = base_dir().as_bytes();
+  b.push(47);
+  b.extend(&sub.as_bytes());
+  let path = b.to_string_utf8().unwrap_or("/tmp/atlas_test_db/x");
+  let mut persist = open_store(path, "atlas-dns-admin!!".as_bytes().slice(0, 16).unwrap_or(Bytes.new())).map_err(|e| 1)?;
+  let loaded = load_all(&mut persist).map_err(|e| 2)?;
+  let srv = server_new(&default_config(), loaded);
+  let mut roles = List.new();
+  roles.push(role_entry(user_subject(&op_id()).ok_or(3)?.to_string_utf8().map_err(|e| 3)?, Role.Operator));
+  roles.push(role_entry(user_subject(&viewer_id()).ok_or(4)?.to_string_utf8().map_err(|e| 4)?, Role.Viewer));
+  return Ok(new_admin_state(persist, srv, new_auth_config(key(), roles)));
+}
+
+fn dns_rcode_and_answers(st: &AdminState, name: &String, qtype: Int) -> (Int, Int)
+  intent "管理 API が更新した共有のストアに DNS の問い合わせをして、（rcode, 回答の数）を返す"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  let mut qs = List.new();
+  qs.push(new_question(from_dotted(&name).unwrap_or(Bytes.new()), qtype, 1));
+  let q = new_message(new_header(1, 0), qs, List.new(), List.new(), List.new(), None);
+  match st.srv.store.acquire() {
+    Ok(guard) => {
+      let r = respond(guard.get(), &q, true);
+      return (r.header.flags % 16, r.answers.len());
+    }
+    Err(e) => {
+      return (0 - 1, 0);
+    }
+  }
+}
+
+// 認証・認可の否定試験。
+fn auth_case(st: &mut AdminState) -> Result<Int, Int>
+  intent "未認証 401・権限不足 403・audience 不一致・期限切れ・鍵違いの拒否と、Viewer の照会・Operator の変更の許可を確かめる"
+  requires none
+  ensures none
+  effects fs, task.share, task.suspend
+{
+  let now_s = 1000;
+  let now_ms = now_s * 1000 + 5000;
+  let op = bearer(&key(), &"sigil-atlas-dns", &op_id(), now_s, 600).ok_or(10)?;
+  let viewer = bearer(&key(), &"sigil-atlas-dns", &viewer_id(), now_s, 600).ok_or(11)?;
+  let nobody = bearer(&key(), &"sigil-atlas-dns", &nobody_id(), now_s, 600).ok_or(12)?;
+  let wrong_aud = bearer(&key(), &"sigil-orchestra", &op_id(), now_s, 600).ok_or(13)?;
+  let wrong_key = bearer(&other_key(), &"sigil-atlas-dns", &op_id(), now_s, 600).ok_or(14)?;
+  let expired = bearer(&key(), &"sigil-atlas-dns", &op_id(), 100, 60).ok_or(15)?;
+  // 未認証・拒否される資格情報は、どの経路でも 401。
+  let mut paths = List.new();
+  paths.push("/api/v1/status");
+  paths.push("/api/v1/zones");
+  paths.push("/api/v1/zones/example.org");
+  let mut i = 0;
+  while i < 3 {
+    let p = paths.get(i).map(|x| x.clone()).unwrap_or("");
+    if !status_is(&call(&mut st, &"GET", &p, &None, &"", now_ms), 401) {
+      return Err(20 + i);
+    }
+    if !status_is(&call(&mut st, &"PUT", &p, &None, &zone_text(), now_ms), 401) {
+      return Err(25 + i);
+    }
+    if !status_is(&call(&mut st, &"GET", &p, &Some("Bearer garbage".as_bytes()), &"", now_ms), 401) {
+      return Err(30 + i);
+    }
+    if !status_is(&call(&mut st, &"GET", &p, &Some("Basic dXNlcjpwYXNz".as_bytes()), &"", now_ms), 401) {
+      return Err(35 + i);
+    }
+    if !status_is(&call(&mut st, &"GET", &p, &Some(wrong_aud.clone()), &"", now_ms), 401) {
+      return Err(40 + i);
+    }
+    if !status_is(&call(&mut st, &"GET", &p, &Some(wrong_key.clone()), &"", now_ms), 401) {
+      return Err(45 + i);
+    }
+    if !status_is(&call(&mut st, &"GET", &p, &Some(expired.clone()), &"", now_ms), 401) {
+      return Err(50 + i);
+    }
+    i = i + 1;
+  }
+  // 有効なトークンでも、ロールの無い主体は 403（照会も）。
+  if !status_is(&call(&mut st, &"GET", &"/api/v1/status", &Some(nobody.clone()), &"", now_ms), 403) {
+    return Err(60);
+  }
+  // Viewer は照会だけ。変更は 403。
+  if !status_is(&call(&mut st, &"GET", &"/api/v1/status", &Some(viewer.clone()), &"", now_ms), 200) {
+    return Err(61);
+  }
+  if !status_is(&call(&mut st, &"GET", &"/api/v1/zones", &Some(viewer.clone()), &"", now_ms), 200) {
+    return Err(62);
+  }
+  if !status_is(&call(&mut st, &"PUT", &"/api/v1/zones/example.org", &Some(viewer.clone()), &zone_text(), now_ms), 403) {
+    return Err(63);
+  }
+  if !status_is(&call(&mut st, &"POST", &"/api/v1/zones/example.org/records", &Some(viewer.clone()), &"{}", now_ms), 403) {
+    return Err(64);
+  }
+  if !status_is(&call(&mut st, &"DELETE", &"/api/v1/zones/example.org", &Some(viewer.clone()), &"", now_ms), 403) {
+    return Err(65);
+  }
+  // 拒否した変更は、何も残していない。
+  let listed = call(&mut st, &"GET", &"/api/v1/zones", &Some(viewer.clone()), &"", now_ms);
+  if !contains(&listed.body, &"[]") {
+    return Err(66);
+  }
+  // Operator は変更できる。
+  if !status_is(&call(&mut st, &"PUT", &"/api/v1/zones/example.org", &Some(op.clone()), &zone_text(), now_ms), 201) {
+    return Err(67);
+  }
+  if !status_is(&call(&mut st, &"GET", &"/api/v1/zones/example.org", &Some(viewer.clone()), &"", now_ms), 200) {
+    return Err(68);
+  }
+  // /api/v1 の外は、認証の前に 404（管理 API ではない）。
+  if !status_is(&call(&mut st, &"GET", &"/other", &None, &"", now_ms), 404) {
+    return Err(69);
+  }
+  return Ok(0);
+}
+
+// ゾーン・レコードの操作。
+fn crud_case(st: &mut AdminState) -> Result<Int, Int>
+  intent "ゾーン・レコードの作成・変更・削除、取り込み・書き出し、入力の拒否を確かめる"
+  requires none
+  ensures none
+  effects fs, task.share, task.suspend
+{
+  let now_s = 1000;
+  let now_ms = now_s * 1000 + 5000;
+  let op = Some(bearer(&key(), &"sigil-atlas-dns", &op_id(), now_s, 600).ok_or(70)?);
+  let z = "/api/v1/zones/example.org";
+  // 書き出し: 取り込める形で、同じ内容を再び取り込める。
+  let out = call(&mut st, &"GET", &"/api/v1/zones/example.org/zonefile", &op, &"", now_ms);
+  if !status_is(&out, 200) || !contains(&out.body, &"ns1.example.org.") {
+    return Err(71);
+  }
+  let exported = out.body.to_string_utf8().map_err(|e| 72)?;
+  if !status_is(&call(&mut st, &"PUT", &z, &op, &exported, now_ms), 200) {
+    return Err(73);
+  }
+  // 起点に大文字を含むパスでも、同じゾーンを指す（永続化側の検索も小文字の起点で行う）。
+  if !status_is(&call(&mut st, &"GET", &"/api/v1/zones/Example.ORG/records", &op, &"", now_ms), 200) {
+    return Err(103);
+  }
+  if !status_is(&call(&mut st, &"PUT", &"/api/v1/zones/EXAMPLE.org/default-ttl", &op, &"{\"ttl\":300}", now_ms), 200) {
+    return Err(104);
+  }
+  // 応答は、変更の直後から DNS に反映される。
+  let (rc0, an0) = dns_rcode_and_answers(&st, &"www.example.org", 1);
+  if rc0 != 0 || an0 != 1 {
+    return Err(74);
+  }
+  // レコードを足す。
+  let added = call(&mut st, &"POST", &"/api/v1/zones/example.org/records", &op, &"{\"name\":\"api\",\"type\":\"A\",\"ttl\":120,\"value\":\"192.0.2.77\"}", now_ms);
+  if !status_is(&added, 201) || !contains(&added.body, &"\"id\":") {
+    return Err(75);
+  }
+  let (rc1, an1) = dns_rcode_and_answers(&st, &"api.example.org", 1);
+  if rc1 != 0 || an1 != 1 {
+    return Err(76);
+  }
+  // 同じレコードの重複は 409。
+  if !status_is(&call(&mut st, &"POST", &"/api/v1/zones/example.org/records", &op, &"{\"name\":\"api\",\"type\":\"A\",\"ttl\":120,\"value\":\"192.0.2.77\"}", now_ms), 409) {
+    return Err(77);
+  }
+  // 一覧に出る。ID を読む（最後に足した ID は、最大）。
+  let listed = call(&mut st, &"GET", &"/api/v1/zones/example.org/records", &op, &"", now_ms);
+  if !status_is(&listed, 200) || !contains(&listed.body, &"api.example.org.") || !contains(&listed.body, &"192.0.2.77") {
+    return Err(78);
+  }
+  let id = 5;
+  let rec = "/api/v1/zones/example.org/records/5";
+  if !contains(&added.body, &"\"id\":5") {
+    return Err(79);
+  }
+  // 置き換え: ID は変わらない。
+  if !status_is(&call(&mut st, &"PUT", &rec, &op, &"{\"name\":\"api\",\"type\":\"A\",\"ttl\":60,\"value\":\"192.0.2.78\"}", now_ms), 200) {
+    return Err(80);
+  }
+  let one = call(&mut st, &"GET", &rec, &op, &"", now_ms);
+  if !status_is(&one, 200) || !contains(&one.body, &"192.0.2.78") || contains(&one.body, &"192.0.2.77") || !contains(&one.body, &"\"ttl\":60") {
+    return Err(81);
+  }
+  // 入力の拒否。
+  if !status_is(&call(&mut st, &"POST", &"/api/v1/zones/example.org/records", &op, &"not json", now_ms), 400) {
+    return Err(82);
+  }
+  if !status_is(&call(&mut st, &"POST", &"/api/v1/zones/example.org/records", &op, &"{\"name\":\"x\",\"type\":\"HINFO\",\"value\":\"a b\"}", now_ms), 422) {
+    return Err(83);
+  }
+  if !status_is(&call(&mut st, &"POST", &"/api/v1/zones/example.org/records", &op, &"{\"name\":\"x.other.net.\",\"type\":\"A\",\"value\":\"192.0.2.1\"}", now_ms), 422) {
+    return Err(84);
+  }
+  if !status_is(&call(&mut st, &"POST", &"/api/v1/zones/example.org/records", &op, &"{\"name\":\"api\",\"type\":\"CNAME\",\"value\":\"www\"}", now_ms), 409) {
+    return Err(85);
+  }
+  if !status_is(&call(&mut st, &"POST", &"/api/v1/zones/example.org/records", &op, &"{\"name\":\"x\",\"type\":\"A\",\"value\":\"192.0.2.9\\nevil A 1.1.1.1\"}", now_ms), 400) {
+    return Err(86);
+  }
+  if !status_is(&call(&mut st, &"POST", &"/api/v1/zones/example.org/records", &op, &"{\"name\":\"x\",\"type\":\"A\",\"value\":\"999.0.0.1\"}", now_ms), 422) {
+    return Err(87);
+  }
+  // 削除。消したあとは DNS も NXDOMAIN。
+  if !status_is(&call(&mut st, &"DELETE", &rec, &op, &"", now_ms), 200) {
+    return Err(88);
+  }
+  if !status_is(&call(&mut st, &"GET", &rec, &op, &"", now_ms), 404) {
+    return Err(89);
+  }
+  if !status_is(&call(&mut st, &"DELETE", &rec, &op, &"", now_ms), 404) {
+    return Err(90);
+  }
+  let (rc2, an2) = dns_rcode_and_answers(&st, &"api.example.org", 1);
+  if rc2 != 3 || an2 != 0 {
+    return Err(91);
+  }
+  // 起点の SOA（ID 1）・NS（ID 2）は、消してゾーンが成り立たなくなるので拒否する。
+  if !status_is(&call(&mut st, &"DELETE", &"/api/v1/zones/example.org/records/1", &op, &"", now_ms), 409) {
+    return Err(92);
+  }
+  if !status_is(&call(&mut st, &"DELETE", &"/api/v1/zones/example.org/records/2", &op, &"", now_ms), 409) {
+    return Err(93);
+  }
+  // 既定の TTL（5〜86,400）。
+  if !status_is(&call(&mut st, &"PUT", &"/api/v1/zones/example.org/default-ttl", &op, &"{\"ttl\":60}", now_ms), 200) {
+    return Err(94);
+  }
+  if !status_is(&call(&mut st, &"PUT", &"/api/v1/zones/example.org/default-ttl", &op, &"{\"ttl\":2}", now_ms), 422) {
+    return Err(95);
+  }
+  if !contains(&call(&mut st, &"GET", &z, &op, &"", now_ms).body, &"\"default_ttl\":60") {
+    return Err(96);
+  }
+  // ゾーンファイルの拒否: 構文・SOA なし。
+  if !status_is(&call(&mut st, &"PUT", &"/api/v1/zones/bad.example", &op, &"this is not a zone file", now_ms), 422) {
+    return Err(97);
+  }
+  if !status_is(&call(&mut st, &"PUT", &"/api/v1/zones/nosoa.example", &op, &"$ORIGIN nosoa.example.\n@ NS ns\nns A 192.0.2.1\n", now_ms), 422) {
+    return Err(98);
+  }
+  // 取り込みの上限（4 MiB）: 1 バイト超えると 413。
+  let mut big = Bytes.new();
+  big.push(59);
+  let mut d = 0;
+  while d < 22 {
+    let copy = big.clone();
+    big.extend(&copy);
+    d = d + 1;
+  }
+  if big.byte_len() != 4194304 {
+    return Err(99);
+  }
+  big.push(10);
+  let r = new_admin_request("PUT", "/api/v1/zones/big.example", op.clone(), big);
+  if !status_is(&handle(&mut st, &r, now_ms), 413) {
+    return Err(100);
+  }
+  // 経路: 未知は 404、許さないメソッドは 405。
+  if !status_is(&call(&mut st, &"GET", &"/api/v1/nothing", &op, &"", now_ms), 404) {
+    return Err(101);
+  }
+  if !status_is(&call(&mut st, &"PATCH", &"/api/v1/zones", &op, &"", now_ms), 405) {
+    return Err(102);
+  }
+  return Ok(id);
+}
+
+fn label_of(n: Int) -> String
+  intent "ゾーンの起点の先頭のラベル（zN）"
+  requires 0 <= n
+  ensures none
+  effects none
+{
+  let mut b = "z".as_bytes();
+  b.extend(&num(n).as_bytes());
+  return b.to_string_utf8().unwrap_or("z");
+}
+
+fn path_of(label: &String) -> String
+  intent "ゾーンの管理 API のパス"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = "/api/v1/zones/".as_bytes();
+  b.extend(&label.as_bytes());
+  b.extend(&".example".as_bytes());
+  return b.to_string_utf8().unwrap_or("");
+}
+
+// ゾーン最大 64 と、ゾーンの削除。
+fn limit_case(st: &mut AdminState) -> Result<Int, Int>
+  intent "ゾーンは 64 個まで作れて、65 個目は拒否され、削除すると空きが戻ることを確かめる"
+  requires none
+  ensures none
+  effects fs, task.share, task.suspend
+{
+  let now_s = 1000;
+  let now_ms = now_s * 1000 + 5000;
+  let op = Some(bearer(&key(), &"sigil-atlas-dns", &op_id(), now_s, 600).ok_or(110)?);
+  // example.org が 1 つあるので、あと 63 個。
+  let mut n = 0;
+  while n < 63 {
+    let label = label_of(n);
+    if !status_is(&call(&mut st, &"PUT", &path_of(&label), &op, &tiny_zone(&label), now_ms), 201) {
+      return Err(111);
+    }
+    n = n + 1;
+  }
+  let extra = label_of(63);
+  let refused = call(&mut st, &"PUT", &path_of(&extra), &op, &tiny_zone(&extra), now_ms);
+  if !status_is(&refused, 422) || !contains(&refused.body, &"too_many_zones") {
+    return Err(112);
+  }
+  let st_resp = call(&mut st, &"GET", &"/api/v1/status", &op, &"", now_ms);
+  if !contains(&st_resp.body, &"\"zones\":64") {
+    return Err(113);
+  }
+  // 既にあるゾーンの置き換えは、満杯でもできる。
+  let first = label_of(0);
+  if !status_is(&call(&mut st, &"PUT", &path_of(&first), &op, &tiny_zone(&first), now_ms), 200) {
+    return Err(114);
+  }
+  // 削除で空きが戻る。
+  if !status_is(&call(&mut st, &"DELETE", &path_of(&first), &op, &"", now_ms), 200) {
+    return Err(115);
+  }
+  if !status_is(&call(&mut st, &"GET", &path_of(&first), &op, &"", now_ms), 404) {
+    return Err(116);
+  }
+  if !status_is(&call(&mut st, &"DELETE", &path_of(&first), &op, &"", now_ms), 404) {
+    return Err(117);
+  }
+  if !status_is(&call(&mut st, &"PUT", &path_of(&extra), &op, &tiny_zone(&extra), now_ms), 201) {
+    return Err(118);
+  }
+  return Ok(0);
+}
+
+// ログの内容: 変更・拒否が、操作者の sub つきで残り、レコードの値は残らない。
+fn log_case(st: &AdminState) -> Result<Int, Int>
+  intent "管理操作・上限超過・認証失敗・ゾーンファイルの拒否がログに残り、レコードの値は残らないことを確かめる"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  let batch = hub_snapshot(&st.srv.tel, 1005000).ok_or(120)?;
+  let wire = batch_wire(&batch);
+  let sub = user_subject(&op_id()).ok_or(121)?.to_string_utf8().map_err(|e| 121)?;
+  let mut events = List.new();
+  events.push("zone_created");
+  events.push("zone_replaced");
+  events.push("zone_deleted");
+  events.push("record_added");
+  events.push("record_replaced");
+  events.push("record_removed");
+  events.push("zone_ttl_changed");
+  events.push("auth_failed");
+  events.push("limit_exceeded");
+  events.push("zonefile_rejected");
+  let mut i = 0;
+  while i < events.len() {
+    match events.get(i) {
+      Some(e) => {
+        if !contains(&wire, &e) {
+          return Err(130 + i);
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  if !contains(&wire, &sub) || !contains(&wire, &"example.org") {
+    return Err(145);
+  }
+  if contains(&wire, &"192.0.2.77") || contains(&wire, &"192.0.2.78") {
+    return Err(146);
+  }
+  if !contains(&wire, &"atlas_dns_zone_records") {
+    return Err(147);
+  }
+  return Ok(0);
+}
+
+// 再起動後の復元: 管理 API で作った状態が、開き直した sigil-db から同じに戻る。
+fn restart_case() -> Result<Int, Int>
+  intent "管理 API で作ったゾーン・レコードが、閉じて開き直したあとにも同じ内容で戻ることを確かめる"
+  requires none
+  ensures none
+  effects env, fs, task.share, task.suspend
+{
+  let now_s = 1000;
+  let now_ms = now_s * 1000 + 5000;
+  let op = Some(bearer(&key(), &"sigil-atlas-dns", &op_id(), now_s, 600).ok_or(150)?);
+  let mut st = fresh_state(&"restart")?;
+  if !status_is(&call(&mut st, &"PUT", &"/api/v1/zones/example.org", &op, &zone_text(), now_ms), 201) {
+    return Err(151);
+  }
+  if !status_is(&call(&mut st, &"POST", &"/api/v1/zones/example.org/records", &op, &"{\"name\":\"api\",\"type\":\"A\",\"ttl\":120,\"value\":\"192.0.2.77\"}", now_ms), 201) {
+    return Err(152);
+  }
+  if !status_is(&call(&mut st, &"POST", &"/api/v1/zones/example.org/records", &op, &"{\"name\":\"@\",\"type\":\"TXT\",\"value\":\"\\\"hello world\\\"\"}", now_ms), 201) {
+    return Err(153);
+  }
+  let before = call(&mut st, &"GET", &"/api/v1/zones/example.org/zonefile", &op, &"", now_ms);
+  let (rc_a, an_a) = dns_rcode_and_answers(&st, &"api.example.org", 1);
+  let mut persist = into_persist(st);
+  let reopened_ok = close_store(persist).is_ok();
+  if !reopened_ok {
+    return Err(154);
+  }
+  let mut again = fresh_state(&"restart")?;
+  let after = call(&mut again, &"GET", &"/api/v1/zones/example.org/zonefile", &op, &"", now_ms);
+  if !status_is(&after, 200) || before.body != after.body {
+    return Err(155);
+  }
+  let (rc_b, an_b) = dns_rcode_and_answers(&again, &"api.example.org", 1);
+  if rc_a != rc_b || an_a != an_b || an_b != 1 {
+    return Err(156);
+  }
+  let listed = call(&mut again, &"GET", &"/api/v1/zones/example.org/records", &op, &"", now_ms);
+  if !contains(&listed.body, &"hello world") {
+    return Err(157);
+  }
+  return Ok(0);
+}
+
+pub fn run() -> Int
+  intent "管理 API の試験を順に実行する"
+  requires none
+  ensures none
+  effects env, fs, task.share, task.suspend
+{
+  match run_all() {
+    Ok(u) => {}
+    Err(c) => {
+      return c;
+    }
+  }
+  return 0;
+}
+
+fn run_all() -> Result<Int, Int>
+  intent "管理 API の試験を順に実行する。落ちたら番号"
+  requires none
+  ensures none
+  effects env, fs, task.share, task.suspend
+{
+  let mut st = fresh_state(&"admin")?;
+  match auth_case(&mut st) {
+    Ok(u) => {}
+    Err(c) => {
+      return Err(1000 + c);
+    }
+  }
+  match crud_case(&mut st) {
+    Ok(u) => {}
+    Err(c) => {
+      return Err(2000 + c);
+    }
+  }
+  match limit_case(&mut st) {
+    Ok(u) => {}
+    Err(c) => {
+      return Err(3000 + c);
+    }
+  }
+  match log_case(&st) {
+    Ok(u) => {}
+    Err(c) => {
+      return Err(4000 + c);
+    }
+  }
+  match restart_case() {
+    Ok(u) => {}
+    Err(c) => {
+      return Err(5000 + c);
+    }
+  }
+  return Ok(0);
+}

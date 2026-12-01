@@ -1,0 +1,62 @@
+// JSON の文字列リテラルの中身を作る小さな部品（管理 API の応答と、ログのフィールドで使う）。
+
+module dns.jsonout
+  targets server
+  trust none
+
+pub fn json_escape_str(s: &String) -> Bytes
+  intent "文字列を JSON 文字列リテラル用にエスケープしたバイト列に変換する (制御文字を含む)"
+  requires none
+  ensures none
+  effects none
+{
+  let mut res = Bytes.new();
+  let sb = s.as_bytes();
+  let mut i = 0;
+  while i < sb.byte_len() {
+    match sb.get(i) {
+      Some(c) => {
+        if c == 34 {
+          res.push(92);
+          res.push(34);
+        } else if c == 92 {
+          res.push(92);
+          res.push(92);
+        } else if c == 8 {
+          res.push(92);
+          res.push(98);
+        } else if c == 9 {
+          res.push(92);
+          res.push(116);
+        } else if c == 10 {
+          res.push(92);
+          res.push(110);
+        } else if c == 12 {
+          res.push(92);
+          res.push(102);
+        } else if c == 13 {
+          res.push(92);
+          res.push(114);
+        } else if c < 32 {
+          res.push(92);
+          res.push(117);
+          res.push(48);
+          res.push(48);
+          let hi = c / 16;
+          let lo = c % 16;
+          res.push(48 + hi);
+          if lo < 10 {
+            res.push(48 + lo);
+          } else {
+            res.push(87 + lo);
+          }
+        } else {
+          res.push(c);
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return res;
+}

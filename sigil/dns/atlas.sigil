@@ -1,0 +1,492 @@
+// sigil-atlas-dns の起動（ADR 0073 決定 7 第 4 段）: sigil-db から読み込んで復元し、DNS（UDP・TCP）と管理 API（別の待ち受け）と
+// argus-observe への送出を 1 つのプロセスで動かす。
+//
+// 使い方: atlas-dns <データのディレクトリ> [--role,<主体>,viewer|operator]...
+// 環境変数:
+//   ATLAS_BEARER_KEY_HEX   管理 API の rune-auth の鍵（audience `sigil-atlas-dns` 用、32 バイトを小文字 hex 64 桁）。必須
+//   ATLAS_DNS_PORT         DNS の UDP・TCP のポート（既定 5300。特権ポートの 53 へは起動側が転送する）
+//   ATLAS_ADMIN_PORT       管理 API のポート（既定 5380。127.0.0.1 だけで待ち受け、sigix のリバースプロキシが前段に立つ）
+//   ATLAS_ARGUS_PORT       argus-observe の取り込み口（既定 7490）
+//   ATLAS_INTERNAL_ALLOW   内部ゾーンへの問い合わせを受け付ける接続元の CIDR（コンマ区切り。既定はループバックだけ）
+//   ATLAS_QUERY_LOG        `1` のときだけ問い合わせログ（DEBUG）を出す。既定は出さない。問い合わせ名は利用者の行動を示しうるので、
+//                          有効にするときは、ログの保持期間を決めて運用する（接続元は /24 に丸め、完全なアドレスは出さない）
+//
+// 管理 API の変更は sigil-db に記録され、再起動のたびに復元される。DNS の問い合わせはメモリのストアから答える。
+
+module dns.atlas
+  targets server
+  trust none
+
+use argus_observe.Level;
+use dns.addr.Cidr;
+use dns.addr.default_allowlist;
+use dns.addr.parse_cidr;
+use dns.admin.AdminRequest;
+use dns.admin.AdminResponse;
+use dns.admin.AdminState;
+use dns.admin.handle;
+use dns.admin.max_body;
+use dns.admin.new_admin_request;
+use dns.admin.new_admin_state;
+use dns.auth.AuthConfig;
+use dns.auth.Role;
+use dns.auth.decode_key;
+use dns.auth.new_auth_config;
+use dns.auth.role_entry;
+use dns.persist.close_store;
+use dns.persist.load_all;
+use dns.persist.open_store;
+use dns.qlog.qname_text;
+use dns.server.Server;
+use dns.server.ServerConfig;
+use dns.server.default_config;
+use dns.server.ports_free;
+use dns.server.serve_server;
+use dns.server.server_new;
+use dns.telemetry.Field;
+use dns.telemetry.TelemetryHub;
+use dns.telemetry.batch_wire;
+use dns.telemetry.decimal_text;
+use dns.telemetry.field;
+use dns.telemetry.hub_acknowledge;
+use dns.telemetry.hub_snapshot;
+use dns.telemetry.note_log;
+use dns.telemetry.note_zone_records;
+use dns.upstream.request_upstream;
+use dns.zone.Store;
+use dns.zone.store_new;
+
+// sigil-db が先頭に保存する、16 バイトのデータベース識別子（形式の検査に使う）。
+fn db_id() -> Bytes
+  intent "データベース識別子（16 バイト）"
+  requires none
+  ensures none
+  effects none
+{
+  return "atlas-dns-store!".as_bytes();
+}
+
+fn now_ms() -> Int
+  intent "壁時計のミリ秒（トークンの期限の検査とログの時刻）"
+  requires none
+  ensures none
+  effects clock
+{
+  return clock.unix_seconds().unwrap_or(0) * 1000;
+}
+
+// HTTP の要求を管理 API の要求にする。Authorization が複数ある要求は、認証なしとして扱う（401）。
+pub fn to_admin_request(request: &HttpRequest) -> AdminRequest
+  intent "HTTP の要求を、管理 API の要求に変換する"
+  requires none
+  ensures none
+  effects none
+{
+  let headers = request.headers();
+  let mut count = 0;
+  let mut i = 0;
+  while i < headers.len() {
+    match headers.get(i) {
+      Some(h) => {
+        if h.name() == "authorization" {
+          count = count + 1;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  let mut authorization = None;
+  if count == 1 {
+    authorization = request.header(&"authorization");
+  }
+  return new_admin_request(request.method(), request.path().to_string_utf8().unwrap_or(""), authorization, request.body());
+}
+
+// 管理 API の応答を HTTP の応答にする。応答は保存しない（no-store）・型の推測をさせない。401 は認証方式を示す。
+pub fn to_http_response(r: &AdminResponse) -> HttpResponse
+  intent "管理 API の応答を HTTP の応答に変換する"
+  requires 200 <= r.status && r.status <= 599
+  ensures none
+  effects none
+{
+  let base = HttpResponse.new(r.status, r.body.clone()).with_header(&"content-type", &r.content_type.as_bytes()).with_header(&"cache-control", &"no-store".as_bytes()).with_header(&"x-content-type-options", &"nosniff".as_bytes());
+  if r.status == 401 {
+    return base.with_header(&"www-authenticate", &"Bearer realm=\"sigil-atlas-dns\"".as_bytes());
+  }
+  return base;
+}
+
+// 1 つの HTTP 要求を処理する（試験からも呼ぶ）。状態のロックは、処理の間だけ持つ。
+pub fn handle_http(lock: &Lock<AdminState>, request: &HttpRequest, now: Int) -> HttpResponse
+  intent "管理 API の HTTP 要求を処理する"
+  requires none
+  ensures none
+  effects fs, task.share, task.suspend
+{
+  match lock.acquire() {
+    Ok(guard) => {
+      let mut held = guard;
+      let reply = handle(held.get_mut(), &to_admin_request(&request), now);
+      return to_http_response(&reply);
+    }
+    Err(e) => {
+      return HttpResponse.new(503, "{\"error\":\"unavailable\"}".as_bytes());
+    }
+  }
+}
+
+struct Connection {
+  shared: SyncShared<Lock<AdminState>>,
+  conn: HttpConn,
+}
+
+// 管理 API の待ち受けのループ。接続ごとに別のルートで処理する。budget 個の接続を受け付けて戻る（負なら戻らない）。
+pub fn serve_admin(listener: &TcpListener, shared: &SyncShared<Lock<AdminState>>, budget: Int) -> Int
+  intent "管理 API の接続を受け付けて処理する"
+  requires none
+  ensures none
+  effects clock, fs, net.server, task
+{
+  return task.roots(64, |group| {
+    let mut accepted = 0;
+    while budget < 0 || accepted < budget {
+      let slot = group.reserve();
+      match listener.accept() {
+        Ok(stream) => {
+          accepted = accepted + 1;
+          slot.start(Connection { shared: shared.clone(), conn: http.conn(stream) }, |data| {
+            http.serve_conn(&data.conn, &http.default_limits().with_body(max_body()), |request| handle_http(data.shared.borrow(), &request, now_ms()));
+          }, |data| {
+            http.abort_conn(data.conn, &http.default_limits().with_body(max_body()));
+          });
+        }
+        Err(e) => {
+          task.sleep(10);
+        }
+      }
+    }
+    return accepted;
+  });
+}
+
+// argus-observe が成功（reasons が空）で受け取ったか。重複したサンプルは reasons に入らない。
+fn argus_received(reply: &HttpResponse) -> Bool
+  intent "argus-observe の取り込みの成功応答か（reasons が空）"
+  requires none
+  ensures none
+  effects none
+{
+  if reply.status() != 200 {
+    return false;
+  }
+  let document = json.parse(&reply.body()).ok();
+  match document {
+    Some(value) => {
+      let nodes = value.nodes();
+      match nodes.get(value.root()) {
+        Some(JsonNode.Object(fields)) => {
+          let mut i = 0;
+          while i < fields.len() {
+            match fields.get(i) {
+              Some(f) => {
+                if f.name() == "reasons" {
+                  match nodes.get(f.index()) {
+                    Some(JsonNode.Array(values)) => {
+                      return values.is_empty();
+                    }
+                    _ => {}
+                  }
+                }
+              }
+              None => {}
+            }
+            i = i + 1;
+          }
+        }
+        _ => {}
+      }
+    }
+    None => {}
+  }
+  return false;
+}
+
+// 送出を 1 回: バッチを取り出し（ロックの外で）argus-observe に送り、受け取られたときだけ外す。
+// 送れなければ、すべて残して次の周期に再送する（欠落の集計は、回復したときの報告に入る）。
+pub fn emit_once(tel: &Lock<TelemetryHub>, argus_port: Int, now: Int) -> Bool
+  intent "ログ・メトリクスを argus-observe に 1 回送る"
+  requires none
+  ensures none
+  effects clock, net.client, task
+{
+  match hub_snapshot(&tel, now) {
+    Some(batch) => {
+      match request_upstream(argus_port, &"POST", &"/ingest", &None, &batch_wire(&batch)) {
+        Some(reply) => {
+          if argus_received(&reply) {
+            hub_acknowledge(&tel, &batch);
+            return true;
+          }
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  return false;
+}
+
+fn env_port(name: &String, default: Int) -> Int
+  intent "環境変数のポート番号（なければ既定）"
+  requires none
+  ensures none
+  effects env
+{
+  return env.get(&name).unwrap_or("").parse_int().unwrap_or(default);
+}
+
+// 内部ゾーンの許可リスト（コンマ区切りの CIDR）。1 つでも読めなければ None。空・未設定なら既定（ループバックだけ）。
+fn allow_list(text: &String) -> Option<List<Cidr>>
+  intent "コンマ区切りの CIDR を読む（1 つでも読めなければ None。空なら既定のループバックだけ）"
+  requires none
+  ensures none
+  effects none
+{
+  if text == "" {
+    return Some(default_allowlist());
+  }
+  let b = text.as_bytes();
+  let mut out = List.new();
+  let mut cur = Bytes.new();
+  let mut i = 0;
+  while i <= b.byte_len() {
+    let c = match i < b.byte_len() {
+      true => b.get(i).unwrap_or(44),
+      false => 44,
+    };
+    if c == 44 {
+      let item = cur.to_string_utf8().unwrap_or("");
+      match parse_cidr(&item) {
+        Some(cidr) => {
+          out.push(cidr);
+        }
+        None => {
+          return None;
+        }
+      }
+      cur = Bytes.new();
+    } else {
+      cur.push(c);
+    }
+    i = i + 1;
+  }
+  return Some(out);
+}
+
+fn valid_subject(s: &String) -> Bool
+  intent "主体の名前（rune-auth の `u` ＋ 32 桁の小文字 hex）か"
+  requires none
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  if b.byte_len() != 33 || b.get(0).unwrap_or(0) != 117 {
+    return false;
+  }
+  let mut i = 1;
+  while i < 33 {
+    let c = b.get(i).unwrap_or(0);
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+// 起動のログ（起動と、読み込んだゾーン数）。
+pub fn log_startup(srv: &Server, zones: Int, now: Int)
+  intent "起動とゾーンの読み込みをログに残す"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  note_log(&srv.tel, now, Level.Info, &"startup", &start_fields(zones));
+  note_log(&srv.tel, now, Level.Info, &"zones_loaded", &start_fields(zones));
+}
+
+// 停止のログ（DNS の待ち受けが終わったとき。code は serve_server の戻り値）。
+pub fn log_stopped(srv: &Server, code: Int, now: Int)
+  intent "停止をログに残す"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  let mut fields = List.new();
+  fields.push(field("code", decimal_text(code + 10)));
+  note_log(&srv.tel, now, Level.Warn, &"stopped", &fields);
+}
+
+fn start_fields(zones: Int) -> List<Field>
+  intent "起動のログのフィールド（読み込んだゾーン数）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut fields = List.new();
+  fields.push(field("zones", decimal_text(zones)));
+  return fields;
+}
+
+// ゾーンのレコード数のゲージを、読み込んだ状態で初期化する。
+fn init_gauges(srv: &Server, store: &Store)
+  intent "読み込んだゾーンごとに、レコード数のゲージを初期化する"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  let mut i = 0;
+  while i < store.zones.len() {
+    match store.zones.get(i) {
+      Some(z) => {
+        note_zone_records(&srv.tel, &qname_text(&z.origin), z.record_count);
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+}
+
+fn run_inner(db_path: &String, auth_config: AuthConfig, cfg: ServerConfig, admin_port: Int, argus_port: Int) -> Result<Int, Int>
+  intent "保存したゾーンを読み込み、DNS と管理 API と送出を動かす"
+  requires none
+  ensures none
+  effects clock, fs, net, task
+{
+  let mut persist = open_store(db_path.clone(), db_id()).map_err(|e| 3)?;
+  let mut loaded = store_new();
+  match load_all(&mut persist) {
+    Ok(s) => {
+      loaded = s;
+    }
+    Err(e) => {
+      let _ = close_store(persist);
+      return Err(4);
+    }
+  }
+  let srv = server_new(&cfg, loaded.clone());
+  init_gauges(&srv, &loaded);
+  log_startup(&srv, loaded.zones.len(), now_ms());
+  let admin = new_admin_state(persist, srv.clone(), auth_config);
+  let shared = SyncShared.new(Lock.new(admin));
+  let tel = SyncShared.new(srv.tel.clone());
+  // DNS の待ち受けは、起動の条件。開けなければ（ポートの使用中・権限不足）、管理 API も送出も始めず、非ゼロで終わる。
+  let free = ports_free(&cfg);
+  if free != 0 {
+    note_log(&srv.tel, now_ms(), Level.Error, &"dns_bind_failed", &List.new());
+    return Err(0 - free + 4);
+  }
+  match net.listen(&"127.0.0.1", admin_port, 128) {
+    Ok(listener) => {
+      let code = task.roots(8, |group| {
+        let dns_slot = group.reserve();
+        dns_slot.start(Pair { srv: srv.clone(), cfg: cfg.clone() }, |data| {
+          let (tx, rx) = task.channel();
+          let rc = serve_server(&data.cfg, &data.srv, 0 - 1, 0 - 1, &tx);
+          log_stopped(&data.srv, rc, now_ms());
+        }, |data| {});
+        let emit_slot = group.reserve();
+        emit_slot.start(Emitter { tel: tel.clone(), port: argus_port }, |t| {
+          while true {
+            let _ = emit_once(t.tel.borrow(), t.port, now_ms());
+            task.sleep(5000);
+          }
+        }, |t| {});
+        return serve_admin(&listener, &shared, 0 - 1);
+      });
+      return Ok(code);
+    }
+    Err(e) => {
+      return Err(5);
+    }
+  }
+}
+
+fn run(db_path: &String, auth_config: AuthConfig, cfg: ServerConfig, admin_port: Int, argus_port: Int) -> Int
+  intent "保存したゾーンを読み込み、DNS と管理 API と送出を動かす。失敗は終了コード"
+  requires none
+  ensures none
+  effects clock, fs, net, task
+{
+  return match run_inner(&db_path, auth_config, cfg, admin_port, argus_port) {
+    Ok(c) => c,
+    Err(c) => c,
+  };
+}
+
+struct Emitter {
+  tel: SyncShared<Lock<TelemetryHub>>,
+  port: Int,
+}
+
+struct Pair {
+  srv: Server,
+  cfg: ServerConfig,
+}
+
+pub fn main(args: List<String>) -> Int
+  intent "sigil-atlas-dns を起動する（DNS・管理 API・送出）"
+  requires none
+  ensures none
+  effects clock, env, fs, net, task
+{
+  let db_path = args.get(0).map(|value| value.clone()).unwrap_or("");
+  if db_path == "" {
+    return 2;
+  }
+  let encoded_key = env.get(&"ATLAS_BEARER_KEY_HEX").unwrap_or("");
+  let key = decode_key(&encoded_key.as_bytes()).unwrap_or(Secret.from_bytes(Bytes.new()));
+  if key.byte_len() != 32 {
+    return 2;
+  }
+  let mut roles = List.new();
+  let mut i = 1;
+  while i + 2 < args.len() {
+    let kind = args.get(i).map(|value| value.clone()).unwrap_or("");
+    let subject = args.get(i + 1).map(|value| value.clone()).unwrap_or("");
+    let value = args.get(i + 2).map(|text| text.clone()).unwrap_or("");
+    if kind == "--role" && (value == "viewer" || value == "operator") && valid_subject(&subject) {
+      let role = match value == "operator" {
+        true => Role.Operator,
+        false => Role.Viewer,
+      };
+      roles.push(role_entry(subject, role));
+    } else {
+      return 2;
+    }
+    i = i + 3;
+  }
+  if i != args.len() || roles.is_empty() {
+    return 2;
+  }
+  let dns_port = env_port(&"ATLAS_DNS_PORT", 5300);
+  let admin_port = env_port(&"ATLAS_ADMIN_PORT", 5380);
+  let argus_port = env_port(&"ATLAS_ARGUS_PORT", 7490);
+  if dns_port < 1 || dns_port > 65535 || admin_port < 1 || admin_port > 65535 || argus_port < 1 || argus_port > 65535 || admin_port == dns_port {
+    return 2;
+  }
+  let mut cfg = default_config();
+  cfg.udp_port = dns_port;
+  cfg.tcp_port = dns_port;
+  match allow_list(&env.get(&"ATLAS_INTERNAL_ALLOW").unwrap_or("")) {
+    Some(list) => {
+      cfg.allow = list;
+    }
+    None => {
+      return 2;
+    }
+  }
+  cfg.query_log = env.get(&"ATLAS_QUERY_LOG").unwrap_or("") == "1";
+  return run(&db_path, new_auth_config(key, roles), cfg, admin_port, argus_port);
+}

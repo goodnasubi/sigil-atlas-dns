@@ -1,0 +1,289 @@
+// 問い合わせログとメトリクスのラベルの整形（ADR 0073 決定 5、第 4 段）。入出力を持たない。
+// - 問い合わせ名: 小文字にし、文字を `[a-z0-9._*-]` に制限して、それ以外は `?` に置き換え、253 バイトで切る（ログへの注入を防ぐ）。
+// - 接続元: IPv4 の下位 8 ビットを 0 にした /24（`a.b.c.0/24`）に丸める。IPv4 以外・読めないものは `-`（完全なアドレスは出さない）。
+// - メトリクスのラベルは有限集合に限る（種別・rcode・トランスポート・理由・パース失敗の分類）。集合の外は `other`。
+
+module dns.qlog
+  targets server
+  trust none
+
+use dns.addr.parse_ip;
+
+// ログに出す問い合わせ名の最大バイト数（表記の 253 バイト）。
+pub fn max_qname_text() -> Int
+  intent "ログに出す問い合わせ名の最大バイト数"
+  requires none
+  ensures result == 253
+  effects none
+{
+  return 253;
+}
+
+// ログ行の最大バイト数（ADR 0067）。
+pub fn max_log_line() -> Int
+  intent "ログ行の最大バイト数（64 KB）"
+  requires none
+  ensures result == 65536
+  effects none
+{
+  return 65536;
+}
+
+fn safe_byte(c: Int) -> Int
+  intent "問い合わせ名の 1 バイトを、小文字にして許可した文字だけ通し、それ以外は ? にする"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = c;
+  if b >= 65 && b <= 90 {
+    b = b + 32;
+  }
+  if (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 46 || b == 95 || b == 42 || b == 45 {
+    return b;
+  }
+  return 63;
+}
+
+// ワイヤー形式の名前を、ドット区切りの安全な文字列にする。ルートは `.`。壊れた名前は、読めたところまで。
+pub fn qname_text(wire: &Bytes) -> String
+  intent "問い合わせ名をログ用の安全な文字列にする（小文字・許可文字のみ・253 バイトまで）"
+  requires none
+  ensures none
+  effects none
+{
+  let total = wire.byte_len();
+  let mut out = Bytes.new();
+  let mut pos = 0;
+  let mut done = false;
+  while !done && pos < total {
+    let len = wire.get(pos).unwrap_or(0);
+    if len == 0 || len > 63 || pos + 1 + len > total {
+      done = true;
+    } else {
+      if out.byte_len() > 0 {
+        out.push(46);
+      }
+      let mut k = 0;
+      while k < len {
+        out.push(safe_byte(wire.get(pos + 1 + k).unwrap_or(63)));
+        k = k + 1;
+      }
+      pos = pos + 1 + len;
+    }
+  }
+  if out.byte_len() == 0 {
+    return ".";
+  }
+  let cut = out.slice(0, max_qname_text()).unwrap_or(out.clone());
+  return cut.to_string_utf8().unwrap_or("?");
+}
+
+fn push_dec(out: &mut Bytes, n: Int)
+  intent "0〜255 の整数を 10 進で書き足す"
+  requires none
+  ensures none
+  effects none
+{
+  if n >= 100 {
+    out.push(48 + n / 100);
+  }
+  if n >= 10 {
+    out.push(48 + n / 10 % 10);
+  }
+  out.push(48 + n % 10);
+}
+
+// 接続元を /24 に丸める。IPv4 だけを扱い、それ以外は `-`。
+pub fn client_text(host: &String) -> String
+  intent "接続元アドレスを IPv4 の /24 に丸める（下位 8 ビットを 0 にする）。完全なアドレスは返さない"
+  requires none
+  ensures none
+  effects none
+{
+  match parse_ip(&host) {
+    Some(ip) => {
+      if ip.byte_len() != 4 {
+        return "-";
+      }
+      let mut out = Bytes.new();
+      push_dec(&mut out, ip.get(0).unwrap_or(0));
+      out.push(46);
+      push_dec(&mut out, ip.get(1).unwrap_or(0));
+      out.push(46);
+      push_dec(&mut out, ip.get(2).unwrap_or(0));
+      out.extend(&".0/24".as_bytes());
+      return out.to_string_utf8().unwrap_or("-");
+    }
+    None => {
+      return "-";
+    }
+  }
+}
+
+pub fn qtype_label(t: Int) -> String
+  intent "問い合わせ種別のラベル（有限集合。集合の外は other）"
+  requires none
+  ensures none
+  effects none
+{
+  if t == 1 {
+    return "A";
+  }
+  if t == 2 {
+    return "NS";
+  }
+  if t == 5 {
+    return "CNAME";
+  }
+  if t == 6 {
+    return "SOA";
+  }
+  if t == 15 {
+    return "MX";
+  }
+  if t == 16 {
+    return "TXT";
+  }
+  if t == 28 {
+    return "AAAA";
+  }
+  if t == 33 {
+    return "SRV";
+  }
+  if t == 257 {
+    return "CAA";
+  }
+  if t == 255 {
+    return "ANY";
+  }
+  if t == 252 {
+    return "AXFR";
+  }
+  if t == 251 {
+    return "IXFR";
+  }
+  return "other";
+}
+
+pub fn rcode_label(r: Int) -> String
+  intent "rcode のラベル（有限集合。集合の外は other）"
+  requires none
+  ensures none
+  effects none
+{
+  if r == 0 {
+    return "NOERROR";
+  }
+  if r == 1 {
+    return "FORMERR";
+  }
+  if r == 2 {
+    return "SERVFAIL";
+  }
+  if r == 3 {
+    return "NXDOMAIN";
+  }
+  if r == 4 {
+    return "NOTIMP";
+  }
+  if r == 5 {
+    return "REFUSED";
+  }
+  return "other";
+}
+
+// パース失敗の分類（dns.types.error_code の番号 1〜17）。
+pub fn parse_class(code: Int) -> String
+  intent "パース失敗の分類のラベル（error_code の番号 1〜17。範囲外は other）"
+  requires none
+  ensures none
+  effects none
+{
+  if code == 1 {
+    return "bad_length";
+  }
+  if code == 2 {
+    return "truncated";
+  }
+  if code == 3 {
+    return "pointer_loop";
+  }
+  if code == 4 {
+    return "trailing";
+  }
+  if code == 5 {
+    return "forward_pointer";
+  }
+  if code == 6 {
+    return "chain_too_long";
+  }
+  if code == 7 {
+    return "pointer_out_of_message";
+  }
+  if code == 8 {
+    return "label_too_long";
+  }
+  if code == 9 {
+    return "name_too_long";
+  }
+  if code == 10 {
+    return "rdlength_mismatch";
+  }
+  if code == 11 {
+    return "txt_string_too_long";
+  }
+  if code == 12 {
+    return "multiple_opt";
+  }
+  if code == 13 {
+    return "bad_opt_position";
+  }
+  if code == 14 {
+    return "opt_owner_not_root";
+  }
+  if code == 15 {
+    return "invalid_name";
+  }
+  if code == 16 {
+    return "value_out_of_range";
+  }
+  if code == 17 {
+    return "message_too_large";
+  }
+  return "other";
+}
+
+// 結果の分類（問い合わせログの項目）。有限集合。
+pub fn outcome_label(rcode: Int, answers: Int, authority: Int, aa: Bool) -> String
+  intent "応答の結果の分類（answer・nodata・referral・nxdomain・refused・notimp・formerr・servfail・other）"
+  requires none
+  ensures none
+  effects none
+{
+  if rcode == 0 {
+    if answers > 0 {
+      return "answer";
+    }
+    if !aa && authority > 0 {
+      return "referral";
+    }
+    return "nodata";
+  }
+  if rcode == 3 {
+    return "nxdomain";
+  }
+  if rcode == 5 {
+    return "refused";
+  }
+  if rcode == 4 {
+    return "notimp";
+  }
+  if rcode == 1 {
+    return "formerr";
+  }
+  if rcode == 2 {
+    return "servfail";
+  }
+  return "other";
+}

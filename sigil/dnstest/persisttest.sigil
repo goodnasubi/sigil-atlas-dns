@@ -1,0 +1,500 @@
+// 第 4 段の永続化の試験（ADR 0073 決定 3・決定 7 第 4 段）。
+// 保存して閉じ、開き直して読み込んだストアが、元のストアと同じ応答を返すこと（再起動後の復元）。
+// ゾーン最大 64・1 ゾーンあたりレコード最大 10,000 の上限が、永続化したあとにも強制されること。
+// 変更（レコードの追加・削除・置き換え・ゾーンの削除・既定 TTL）が、開き直したあとにも残ること。
+// `run` は 0 か、最初に落ちた番号を返す。保存先は環境変数 ATLAS_TEST_DB の下（scripts/check.sh が毎回一時ディレクトリを作る）。
+
+module dnstest.persisttest
+  targets server
+  trust none
+
+use dns.encode.encode_message;
+use dns.name.from_dotted;
+use dns.persist.PersistError;
+use dns.persist.PersistStore;
+use dns.persist.add_record;
+use dns.persist.close_store;
+use dns.persist.create_zone;
+use dns.persist.delete_zone;
+use dns.persist.list_records;
+use dns.persist.load_all;
+use dns.persist.open_store;
+use dns.persist.remove_record;
+use dns.persist.replace_zone;
+use dns.persist.set_default_ttl;
+use dns.respond.respond;
+use dns.types.Message;
+use dns.types.RData;
+use dns.types.new_header;
+use dns.types.new_message;
+use dns.types.new_question;
+use dns.zone.Store;
+use dns.zone.Zone;
+use dns.zone.ZoneError;
+use dns.zone.ZoneKind;
+use dns.zone.store_add_zone;
+use dns.zone.zone_add;
+use dns.zone.zone_new;
+use dns.zone.zone_records;
+use dns.zonefile.import_zone;
+use dnstest.srvdata.example_origin_name;
+use dnstest.srvdata.server_store;
+use dnstest.srvdata.server_text;
+
+fn db_id() -> Bytes
+  intent "試験用のデータベース識別子（16 バイト）"
+  requires none
+  ensures none
+  effects none
+{
+  return "atlas-dns-test!!".as_bytes();
+}
+
+fn path_in(sub: &String) -> String
+  intent "試験の保存先の下のディレクトリ名を作る"
+  requires none
+  ensures none
+  effects env
+{
+  let mut b = base_dir().as_bytes();
+  b.push(47);
+  b.extend(&sub.as_bytes());
+  return b.to_string_utf8().unwrap_or("/tmp/atlas_test_db/x");
+}
+
+fn base_dir() -> String
+  intent "試験の保存先の親ディレクトリ（環境変数 ATLAS_TEST_DB）"
+  requires none
+  ensures none
+  effects env
+{
+  return env.get(&"ATLAS_TEST_DB").unwrap_or("/tmp/atlas_test_db");
+}
+
+fn query(name: &String, qtype: Int) -> Message
+  intent "再帰要求なし・EDNS0 なしの問い合わせを作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut qs = List.new();
+  qs.push(new_question(from_dotted(&name).unwrap_or(Bytes.new()), qtype, 1));
+  return new_message(new_header(1, 0), qs, List.new(), List.new(), List.new(), None);
+}
+
+// 問い合わせの応答（符号化したバイト列）。符号化できなければ空。
+fn answer_bytes(s: &Store, name: &String, qtype: Int) -> Bytes
+  intent "ストアの応答を符号化したバイト列にする"
+  requires none
+  ensures none
+  effects none
+{
+  let q = query(&name, qtype);
+  let r = respond(&s, &q, true);
+  return encode_message(&r, true).unwrap_or(Bytes.new());
+}
+
+// 2 つのストアが、同じ問い合わせ群に同じ応答を返すか。違う最初の番号（1 から）を返し、同じなら 0。
+fn first_difference(a: &Store, b: &Store) -> Int
+  intent "2 つのストアの応答が、代表的な問い合わせ群で一致するかを調べる"
+  requires none
+  ensures none
+  effects none
+{
+  let mut names = List.new();
+  names.push(("example.com", 6));
+  names.push(("example.com", 2));
+  names.push(("ns1.example.com", 1));
+  names.push(("www.example.com", 1));
+  names.push(("a.example.com", 1));
+  names.push(("x.wild.example.com", 1));
+  names.push(("host.sub.example.com", 1));
+  names.push(("nope.example.com", 1));
+  names.push(("web.example.com", 28));
+  names.push(("big.example.com", 16));
+  names.push(("huge.example.com", 16));
+  names.push(("example.org", 1));
+  names.push(("sigix.sigil.internal", 1));
+  names.push(("sigil.internal", 6));
+  let mut i = 0;
+  while i < names.len() {
+    match names.get(i) {
+      Some(item) => {
+        let (n, t) = item.clone();
+        let x = answer_bytes(&a, &n, t);
+        let y = answer_bytes(&b, &n, t);
+        if x.byte_len() == 0 || x != y {
+          return i + 1;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn store_zone_count(s: &Store) -> Int
+  intent "ストアのゾーンの数"
+  requires none
+  ensures none
+  effects none
+{
+  return s.zones.len();
+}
+
+fn zone_by_origin(s: &Store, origin: &Bytes) -> Option<Zone>
+  intent "起点でゾーンを探して複製を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < s.zones.len() {
+    match s.zones.get(i) {
+      Some(z) => {
+        if z.origin == origin {
+          return Some(z.clone());
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return None;
+}
+
+// 開いて、失敗したら番号を返す。
+fn open_at(path: &String) -> Result<PersistStore, Int>
+  intent "試験用のデータベースを開く"
+  requires none
+  ensures none
+  effects fs
+{
+  return open_store(path.clone(), db_id()).map_err(|e| 1);
+}
+
+// 再起動後の復元: 保存して閉じ、開き直して読み込む。同じ応答が返る。
+fn restore_case() -> Result<Int, Int>
+  intent "ゾーン・レコードを保存して開き直し、同じ応答が返ることを確かめる"
+  requires none
+  ensures none
+  effects env, fs
+{
+  let path = path_in(&"restore");
+  let original = server_store().map_err(|e| 10)?;
+  let mut st = open_at(&path).map_err(|e| 11)?;
+  let mut i = 0;
+  while i < original.zones.len() {
+    match original.zones.get(i) {
+      Some(z) => {
+        if create_zone(&mut st, &z, 1000).is_err() {
+          return Err(12);
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  // 同じ起点を、もう一度新しく作ることはできない。
+  match original.zones.get(0) {
+    Some(z) => {
+      match create_zone(&mut st, &z, 1001) {
+        Err(PersistError.Exists) => {}
+        _ => {
+          return Err(13);
+        }
+      }
+    }
+    None => {}
+  }
+  if close_store(st).is_err() {
+    return Err(14);
+  }
+  // 開き直す（再起動）。
+  let mut again = open_at(&path).map_err(|e| 15)?;
+  let restored = load_all(&mut again).map_err(|e| 16)?;
+  if store_zone_count(&restored) != 2 {
+    return Err(17);
+  }
+  let diff = first_difference(&original, &restored);
+  if diff != 0 {
+    return Err(100 + diff);
+  }
+  if close_store(again).is_err() {
+    return Err(18);
+  }
+  return Ok(0);
+}
+
+fn example_zone() -> Result<Zone, ZoneError>
+  intent "example.com のゾーン"
+  requires none
+  ensures none
+  effects none
+{
+  return import_zone(&server_text(), &example_origin_name(), ZoneKind.Public, None);
+}
+
+// 変更が、開き直したあとにも残る（追加・削除・置き換え・既定 TTL・ゾーンの削除）。
+fn mutation_case() -> Result<Int, Int>
+  intent "レコード・ゾーンの変更が、開き直したあとにも残ることを確かめる"
+  requires none
+  ensures none
+  effects env, fs
+{
+  let path = path_in(&"mutation");
+  let z = example_zone().map_err(|e| 20)?;
+  let origin = example_origin_name();
+  let mut st = open_at(&path).map_err(|e| 21)?;
+  if create_zone(&mut st, &z, 2000).is_err() {
+    return Err(22);
+  }
+  // レコードを足す。ID は 1 から振られ、既存のレコードの数のあとから続く。
+  let existing = zone_records(&z).len();
+  let owner = from_dotted(&"new.example.com").unwrap_or(Bytes.new());
+  let added = add_record(&mut st, &origin, &owner, 300, &RData.A(3221225985), 2001).map_err(|e| 23)?;
+  if added != existing + 1 {
+    return Err(24);
+  }
+  if set_default_ttl(&mut st, &origin, 60, 2002).is_err() {
+    return Err(25);
+  }
+  // 最後に読み込んだレコード（SOA でも NS でもない）を 1 つ消す。消したあと、同じ ID は二度と使われない。
+  if remove_record(&mut st, &origin, existing, 2003).is_err() {
+    return Err(26);
+  }
+  match remove_record(&mut st, &origin, existing, 2004) {
+    Err(PersistError.NotFound) => {}
+    _ => {
+      return Err(27);
+    }
+  }
+  let second = add_record(&mut st, &origin, &owner, 300, &RData.A(3221225986), 2005).map_err(|e| 28)?;
+  if second != existing + 2 {
+    return Err(29);
+  }
+  if close_store(st).is_err() {
+    return Err(30);
+  }
+  let mut again = open_at(&path).map_err(|e| 31)?;
+  let records = list_records(&mut again, &origin).map_err(|e| 32)?;
+  // 元の数 - 1（消した）+ 2（足した）。消した ID（existing）は無い。
+  if records.len() != existing + 1 {
+    return Err(33);
+  }
+  let mut i = 0;
+  while i < records.len() {
+    match records.get(i) {
+      Some(r) => {
+        if r.id == existing {
+          return Err(34);
+        }
+      }
+      None => {
+        return Err(35);
+      }
+    }
+    i = i + 1;
+  }
+  let loaded = load_all(&mut again).map_err(|e| 36)?;
+  match zone_by_origin(&loaded, &origin) {
+    Some(lz) => {
+      if lz.default_ttl != 60 {
+        return Err(37);
+      }
+      if lz.record_count != existing + 1 {
+        return Err(38);
+      }
+    }
+    None => {
+      return Err(39);
+    }
+  }
+  // 置き換え: 空に近いゾーンで置き換えると、古いレコードは残らない。
+  let mut small = zone_new(origin.clone(), ZoneKind.Public, Some(300)).map_err(|e| 40)?;
+  let apex = origin.clone();
+  if zone_add(&mut small, &apex, 3600, RData.Soa(from_dotted(&"ns1.example.com").unwrap_or(Bytes.new()), from_dotted(&"hostmaster.example.com").unwrap_or(Bytes.new()), 2, 7200, 900, 1209600, 300)).is_err() {
+    return Err(41);
+  }
+  if zone_add(&mut small, &apex, 3600, RData.Ns(from_dotted(&"ns1.example.com").unwrap_or(Bytes.new()))).is_err() {
+    return Err(42);
+  }
+  if replace_zone(&mut again, &small, 2006).is_err() {
+    return Err(43);
+  }
+  let after = list_records(&mut again, &origin).map_err(|e| 44)?;
+  if after.len() != 2 {
+    return Err(45);
+  }
+  // ゾーンの削除。消したあとは読めず、読み込んでも出てこない。
+  if delete_zone(&mut again, &origin).is_err() {
+    return Err(46);
+  }
+  match list_records(&mut again, &origin) {
+    Err(PersistError.NotFound) => {}
+    _ => {
+      return Err(47);
+    }
+  }
+  match delete_zone(&mut again, &origin) {
+    Err(PersistError.NotFound) => {}
+    _ => {
+      return Err(48);
+    }
+  }
+  let empty = load_all(&mut again).map_err(|e| 49)?;
+  if store_zone_count(&empty) != 0 {
+    return Err(50);
+  }
+  if close_store(again).is_err() {
+    return Err(51);
+  }
+  return Ok(0);
+}
+
+fn num_text(prefix: &String, n: Int, suffix: &String) -> String
+  intent "接頭辞・番号・接尾辞をつなげた名前の文字列を作る"
+  requires 0 <= n
+  ensures none
+  effects none
+{
+  let mut b = prefix.as_bytes();
+  let mut digits = Bytes.new();
+  let mut v = n;
+  if v == 0 {
+    digits.push(48);
+  }
+  while v > 0 {
+    digits.push(48 + v % 10);
+    v = v / 10;
+  }
+  let mut k = digits.byte_len();
+  while k > 0 {
+    k = k - 1;
+    b.push(digits.get(k).unwrap_or(48));
+  }
+  b.extend(&suffix.as_bytes());
+  return b.to_string_utf8().unwrap_or("");
+}
+
+fn soa_ns_zone(origin_text: &String, kind: ZoneKind) -> Result<Zone, Int>
+  intent "起点に SOA と NS だけを持つゾーンを作る"
+  requires none
+  ensures none
+  effects none
+{
+  let origin = from_dotted(&origin_text).map_err(|e| 1)?;
+  let ns = from_dotted(&num_text(&"ns.", 0, &origin_text)).map_err(|e| 2)?;
+  let mut z = zone_new(origin.clone(), kind, None).map_err(|e| 3)?;
+  zone_add(&mut z, &origin, 3600, RData.Soa(ns.clone(), ns.clone(), 1, 7200, 900, 1209600, 300)).map_err(|e| 4)?;
+  zone_add(&mut z, &origin, 3600, RData.Ns(ns)).map_err(|e| 5)?;
+  return Ok(z);
+}
+
+// 上限は永続化したあとにも強制される: 1 ゾーン 10,000 レコードと、64 ゾーン。
+fn limits_case() -> Result<Int, Int>
+  intent "ゾーン最大 64・レコード最大 10,000 が、保存して読み込んだあとにも強制されることを確かめる"
+  requires none
+  ensures none
+  effects env, fs
+{
+  let path = path_in(&"limits");
+  let mut st = open_at(&path).map_err(|e| 61)?;
+  // 10,000 レコードのゾーン（SOA・NS 各 1 と、A 9,998 件）。
+  let mut big = soa_ns_zone(&"big.example", ZoneKind.Public).map_err(|e| 62)?;
+  let mut i = 0;
+  while i < 9998 {
+    let owner = from_dotted(&num_text(&"h", i, &".big.example")).map_err(|e| 63)?;
+    zone_add(&mut big, &owner, 300, RData.A(3221225985 + i)).map_err(|e| 64)?;
+    i = i + 1;
+  }
+  if big.record_count != 10000 {
+    return Err(65);
+  }
+  create_zone(&mut st, &big, 3000).map_err(|e| 66)?;
+  // 64 ゾーン（上の 1 つを含む）。
+  let mut n = 1;
+  while n < 64 {
+    let z = soa_ns_zone(&num_text(&"z", n, &".example"), ZoneKind.Public).map_err(|e| 67)?;
+    create_zone(&mut st, &z, 3001).map_err(|e| 68)?;
+    n = n + 1;
+  }
+  close_store(st).map_err(|e| 69)?;
+  let mut again = open_at(&path).map_err(|e| 70)?;
+  let mut loaded = load_all(&mut again).map_err(|e| 71)?;
+  if store_zone_count(&loaded) != 64 {
+    return Err(72);
+  }
+  let big_origin = from_dotted(&"big.example").map_err(|e| 73)?;
+  let mut restored = zone_by_origin(&loaded, &big_origin).ok_or(74)?;
+  if restored.record_count != 10000 {
+    return Err(75);
+  }
+  // 10,001 件目は、読み込んだあとでも拒否される。
+  let extra = from_dotted(&"extra.big.example").map_err(|e| 76)?;
+  match zone_add(&mut restored, &extra, 300, RData.A(1)) {
+    Err(ZoneError.TooManyRecords) => {}
+    _ => {
+      return Err(77);
+    }
+  }
+  // 65 個目のゾーンは、読み込んだあとでも拒否される。
+  let extra_zone = soa_ns_zone(&"z64.example", ZoneKind.Public).map_err(|e| 78)?;
+  match store_add_zone(&mut loaded, extra_zone) {
+    Err(ZoneError.TooManyZones) => {}
+    _ => {
+      return Err(79);
+    }
+  }
+  close_store(again).map_err(|e| 80)?;
+  return Ok(0);
+}
+
+pub fn run_fast() -> Int
+  intent "永続化の試験のうち、評価器でも短く終わるもの（復元と変更）"
+  requires none
+  ensures none
+  effects env, fs
+{
+  match restore_case() {
+    Ok(_) => {}
+    Err(c) => {
+      return 1000 + c;
+    }
+  }
+  match mutation_case() {
+    Ok(_) => {}
+    Err(c) => {
+      return 2000 + c;
+    }
+  }
+  return 0;
+}
+
+pub fn run() -> Int
+  intent "永続化の試験を順に実行する"
+  requires none
+  ensures none
+  effects env, fs
+{
+  match restore_case() {
+    Ok(_) => {}
+    Err(c) => {
+      return 1000 + c;
+    }
+  }
+  match mutation_case() {
+    Ok(_) => {}
+    Err(c) => {
+      return 2000 + c;
+    }
+  }
+  match limits_case() {
+    Ok(_) => {}
+    Err(c) => {
+      return 3000 + c;
+    }
+  }
+  return 0;
+}

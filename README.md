@@ -57,6 +57,16 @@ ADR 0073 決定 7 の実装段のうち、**第 1 段（DNS メッセージの�
 - **内部ゾーン**: 接続元が許可リスト（既定はループバックの 127.0.0.0/8 と `::1` だけ。設定で足す）に入るときだけ答える。許可外には、内部名が存在するかによらず REFUSED。公開ゾーンは許可リストによらず答える。
 - **時間に依存する判定**: RRL の窓・追い出し・TCP のアイドル期限は、単調時計の値（ナノ秒）を引数で受け取る関数として書き、注入した時刻で決定的に試験する（`sigil run` には単調時計を差し替える手段がないため）。実時間で待つ試験は、アイドル期限を 300 ミリ秒に設定した小さなものだけ。
 
+## 永続化・管理 API・観測の約束（第 4 段）
+
+- **永続化（決定 3）**: 真実の源泉は sigil-db。ゾーン・レコードの変更は ACID トランザクションで記録し、起動時に `load_all` でメモリへ読み込む（問い合わせはメモリから答える）。表は `dns_zones`・`dns_records`・`dns_rdata` で、RDATA は 3,000 バイトごとの部分に分けて持つ。ゾーン最大 64・1 ゾーンあたりレコード最大 10,000 は、読み込みでも新しい変更でも、メモリのモデルが同じ規則で強制する。保存に失敗した変更はメモリに反映しない（503）。sigil-stash-kv は使わない。
+- **管理 API（決定 6）**: `ATLAS_ADMIN_PORT`（既定 5380。127.0.0.1 だけ。DNS のポートと別。前段に sigix のリバースプロキシを置く）で `/api/v1/...` を提供する。`status`・`zones`・`zones/{origin}`（`PUT` はゾーンファイルの本文で作成／置き換え。最大 4 MiB）・`zones/{origin}/zonefile`・`zones/{origin}/records[/{id}]`・`zones/{origin}/default-ttl`。レコードの JSON は `{"name","type","ttl"（省略可）,"value"}` で、値はゾーンファイルの書き方（解釈は取り込みと同じ実装）。
+- **認証・認可**: すべての管理要求は `Authorization: Bearer <rune-auth のトークン>`（audience `sigil-atlas-dns`。検証は標準ライブラリの `web.verify_bearer`）。ロールは主体（`u` ＋ 32 桁 hex）から設定表で引く（`--role,<主体>,viewer|operator`）。未認証・audience 違い・期限切れ・鍵違い・Authorization の重複は 401、権限不足（Viewer の変更・ロールの無い主体）は 403。
+- **観測（決定 5）**: `component` は `sigil-atlas-dns`。ログ・メトリクスはメモリ上の有界な待ち行列に積むだけで、問い合わせの処理をブロックしない。満杯の欠落は数え、送出が回復したとき `telemetry_dropped` の警告 1 行で報告する。メトリクスは `atlas_dns_queries_total`（種別・rcode・トランスポート）・`atlas_dns_query_duration_seconds`・`atlas_dns_truncated_total`・`atlas_dns_refused_total`（`out_of_zone`・`acl`・`axfr`・`rate_limit`）・`atlas_dns_zone_records`（ゾーン名）・`atlas_dns_parse_errors_total`（分類）・`atlas_dns_telemetry_dropped_total`。ラベルは有限集合だけ。常時のログは、起動・停止・ゾーンの読み込み・変更（操作者の `sub` と対象ゾーン名。レコードの値は出さない）・上限超過・パース失敗の分類・認証失敗。
+- **問い合わせログの丸め**: 既定で出さない。`ATLAS_QUERY_LOG=1` のときだけ `DEBUG` で出す。項目は、問い合わせ名（小文字・`[a-z0-9._*-]` 以外は `?`・253 バイトまで）・種別・rcode・所要時間・結果の分類、接続元は IPv4 の /24（`a.b.c.0/24`。それ以外は `-`）だけ。**問い合わせ名は利用者の行動を示しうるので、有効にするときはログの保持期間を決めて運用する。**ログ行の最大は 64 KB。
+- **起動**: `atlas-dns <データのディレクトリ> --role,<主体>,operator ...`。環境変数は `ATLAS_BEARER_KEY_HEX`（必須）・`ATLAS_DNS_PORT`・`ATLAS_ADMIN_PORT`・`ATLAS_ARGUS_PORT`・`ATLAS_INTERNAL_ALLOW`（内部ゾーンの許可 CIDR。コンマ区切り）・`ATLAS_QUERY_LOG`。
+- **連携先の固定**: sigil-db・argus-observe・rune-auth・sigix は `scripts/check.sh` の完全なコミット SHA で固定する。連携先の内部仕様は変えない。
+
 ## 検査
 
 ```bash

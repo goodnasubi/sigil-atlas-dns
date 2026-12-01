@@ -390,3 +390,13 @@ pub fn decode_message(b: &Bytes) -> Result<Message, WireError>
   }
   return Ok(new_message(new_header(id, flags), questions, answers, authority, additional, edns));
 }
+
+// RDATA だけを復号する（永続化したレコードを読み戻すために使う）。bytes は RDATA そのもの（非圧縮）。
+pub fn decode_rdata(rtype: Int, b: &Bytes) -> Result<RData, WireError>
+  intent "種別と非圧縮の RDATA から RData を復元する"
+  requires none
+  ensures none
+  effects none
+{
+  return read_rdata(&b, rtype, 0, b.byte_len());
+}

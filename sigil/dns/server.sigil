@@ -10,6 +10,7 @@ module dns.server
   targets server
   trust none
 
+use argus_observe.Level;
 use dns.addr.Cidr;
 use dns.addr.allowed;
 use dns.addr.default_allowlist;
@@ -18,11 +19,28 @@ use dns.encode.encode_message;
 use dns.fit.fit_udp;
 use dns.fit.udp_limit;
 use dns.idle.idle_remaining_ms;
+use dns.qlog.client_text;
+use dns.qlog.outcome_label;
+use dns.qlog.parse_class;
+use dns.qlog.qname_text;
+use dns.qlog.qtype_label;
+use dns.qlog.rcode_label;
+use dns.respond.refusal_reason;
 use dns.respond.respond;
 use dns.rrl.Rrl;
 use dns.rrl.rrl_allow;
 use dns.rrl.rrl_new;
+use dns.telemetry.TelemetryHub;
+use dns.telemetry.decimal_text;
+use dns.telemetry.field;
+use dns.telemetry.new_hub;
+use dns.telemetry.note_log;
+use dns.telemetry.note_parse_error;
+use dns.telemetry.note_query;
+use dns.telemetry.note_refused;
+use dns.telemetry.note_truncated;
 use dns.types.Message;
+use dns.types.error_code;
 use dns.types.new_header;
 use dns.types.new_message;
 use dns.zone.Store;
@@ -44,6 +62,8 @@ pub struct ServerConfig {
   tcp_idle_ms: Int,
   // 内部ゾーンへの問い合わせを受け付ける接続元（CIDR の並び）。
   allow: List<Cidr>,
+  // 問い合わせログ（DEBUG）を出すか。既定は出さない（ADR 0073 決定 5。有効にしたときは、問い合わせ名が利用者の行動を示しうるので、ログの保持期間に注意する）。
+  query_log: Bool,
 }
 
 // 既定の設定: 127.0.0.1 の高位ポート 5300（UDP・TCP）・UDP の受信上限 65,507・RRL は毎秒 20 応答・状態表 10,000 件・
@@ -54,7 +74,7 @@ pub fn default_config() -> ServerConfig
   ensures none
   effects none
 {
-  return ServerConfig { udp_host: "127.0.0.1", udp_port: 5300, tcp_host: "127.0.0.1", tcp_port: 5300, udp_max: 65507, rrl_limit: 20, rrl_window_ns: 1000000000, rrl_cap: 10000, tcp_max_conns: 256, tcp_idle_ms: 10000, allow: default_allowlist() };
+  return ServerConfig { udp_host: "127.0.0.1", udp_port: 5300, tcp_host: "127.0.0.1", tcp_port: 5300, udp_max: 65507, rrl_limit: 20, rrl_window_ns: 1000000000, rrl_cap: 10000, tcp_max_conns: 256, tcp_idle_ms: 10000, allow: default_allowlist(), query_log: false };
 }
 
 // 待ち受けのタスクが共有する状態（ゾーンのストアと RRL の状態は Lock で共有し、写しは同じ実体を指す）。
@@ -65,6 +85,9 @@ pub struct Server {
   udp_max: Int,
   tcp_idle_ms: Int,
   tcp_max_conns: Int,
+  // ログ・メトリクスの送出器（Lock で共有。管理 API と同じ実体）と、問い合わせログを出すか。
+  tel: Lock<TelemetryHub>,
+  query_log: Bool,
 }
 
 pub fn server_new(cfg: &ServerConfig, store: Store) -> Server
@@ -73,7 +96,7 @@ pub fn server_new(cfg: &ServerConfig, store: Store) -> Server
   ensures none
   effects none
 {
-  return Server { store: Lock.new(store), rrl: Lock.new(rrl_new(cfg.rrl_limit, cfg.rrl_window_ns, cfg.rrl_cap)), allow: cfg.allow.clone(), udp_max: cfg.udp_max, tcp_idle_ms: cfg.tcp_idle_ms, tcp_max_conns: cfg.tcp_max_conns };
+  return Server { store: Lock.new(store), rrl: Lock.new(rrl_new(cfg.rrl_limit, cfg.rrl_window_ns, cfg.rrl_cap)), allow: cfg.allow.clone(), udp_max: cfg.udp_max, tcp_idle_ms: cfg.tcp_idle_ms, tcp_max_conns: cfg.tcp_max_conns, tel: Lock.new(new_hub(4096, 4194304)), query_log: cfg.query_log };
 }
 
 // 設定の範囲を検査する。正しければ true。
@@ -135,11 +158,13 @@ fn bare_reply(id: Int, qflags: Int, rcode: Int) -> Message
 
 // 問い合わせ（のバイト列）に答える。短すぎる（ヘッダーに満たない）もの・応答（QR 付き）・レート制限の超過は破棄する。
 // 復号できないが ID が読めるものは FORMERR。zone の転送（AXFR・IXFR）は、応答（REFUSED）のあとに接続を閉じる。
-fn answer(srv: &Server, data: &Bytes, host: &String, now: Int) -> Answer
+// 記録（ADR 0073 決定 5）: 件数・所要時間・REFUSED の理由・パース失敗の分類を数え、問い合わせログが有効なときだけ DEBUG で 1 行出す。
+// 記録は共有の待ち行列・カウンタを更新するだけで、I/O をしない（問い合わせの処理を止めない）。transport は "udp" か "tcp"。
+fn answer(srv: &Server, data: &Bytes, host: &String, now: Int, transport: &String) -> Answer
   intent "受信したメッセージに答える。破棄・FORMERR・権威応答のどれか"
   requires none
   ensures none
-  effects task.share, task.suspend
+  effects clock, task.share, task.suspend
 {
   if data.byte_len() < 12 {
     return drop_answer();
@@ -158,43 +183,76 @@ fn answer(srv: &Server, data: &Bytes, host: &String, now: Int) -> Answer
     Err(e) => {}
   }
   if !pass {
+    note_refused(&srv.tel, &"rate_limit");
     return drop_answer();
   }
   let id = u16_at(&data, 0);
   match decode_message(&data) {
     Err(e) => {
+      let class = parse_class(error_code(&e));
+      note_parse_error(&srv.tel, &class);
+      let mut fields = List.new();
+      fields.push(field("class", class));
+      note_log(&srv.tel, clock.unix_seconds().unwrap_or(0) * 1000, Level.Warn, &"parse_failed", &fields);
       return Answer { reply: Some(bare_reply(id, qflags, 1)), limit: 512, close: false };
     }
     Ok(q) => {
       let internal_ok = allowed(&srv.allow, &host);
       let mut reply = bare_reply(id, qflags, 2);
+      let mut reason = "out_of_zone";
       match srv.store.acquire() {
         Ok(guard) => {
           reply = respond(guard.get(), &q, internal_ok);
+          if reply.header.flags % 16 == 5 {
+            reason = refusal_reason(guard.get(), &q, internal_ok);
+          }
         }
         Err(e) => {}
       }
-      let transfer = match q.questions.get(0) {
-        Some(question) => question.qtype == 251 || question.qtype == 252,
-        None => false,
-      };
+      let rcode = reply.header.flags % 16;
+      let mut qtype = 0;
+      let mut qname = Bytes.new();
+      match q.questions.get(0) {
+        Some(question) => {
+          qtype = question.qtype;
+          qname = question.name.clone();
+        }
+        None => {}
+      }
+      let finished = clock.monotonic_nanos().unwrap_or(now);
+      let elapsed = finished - now;
+      note_query(&srv.tel, &qtype_label(qtype), &rcode_label(rcode), &transport, to_float(elapsed) / 1000000000.0);
+      if rcode == 5 {
+        note_refused(&srv.tel, &reason);
+      }
+      if srv.query_log {
+        let mut fields = List.new();
+        fields.push(field("qname", qname_text(&qname)));
+        fields.push(field("qtype", qtype_label(qtype)));
+        fields.push(field("rcode", rcode_label(rcode)));
+        fields.push(field("duration_us", decimal_text(elapsed / 1000)));
+        fields.push(field("outcome", outcome_label(rcode, reply.answers.len(), reply.authority.len(), reply.header.flags / 1024 % 2 == 1)));
+        fields.push(field("client", client_text(&host)));
+        note_log(&srv.tel, clock.unix_seconds().unwrap_or(0) * 1000, Level.Debug, &"query", &fields);
+      }
+      let transfer = qtype == 251 || qtype == 252;
       return Answer { reply: Some(reply), limit: udp_limit(&q.edns), close: transfer };
     }
   }
 }
 
-// UDP で送るバイト列（空なら送らない）。大きさに収まらなければ TC。符号化に失敗したら SERVFAIL。
-fn udp_bytes(a: &Answer) -> Bytes
-  intent "UDP で送る応答のバイト列を作る"
+// UDP で送るバイト列（空なら送らない）と、TC を立てて切り詰めたか。大きさに収まらなければ TC。符号化に失敗したら SERVFAIL。
+fn udp_bytes(a: &Answer) -> (Bytes, Bool)
+  intent "UDP で送る応答のバイト列を作る（TC の有無つき）"
   requires none
   ensures none
   effects none
 {
   return match a.reply {
-    None => Bytes.new(),
+    None => (Bytes.new(), false),
     Some(m) => match fit_udp(&m, a.limit) {
-      Ok((b, cut)) => b,
-      Err(e) => servfail_bytes(m.header.id, m.header.flags),
+      Ok((b, cut)) => (b, cut),
+      Err(e) => (servfail_bytes(m.header.id, m.header.flags), false),
     },
   };
 }
@@ -242,7 +300,10 @@ pub fn udp_loop(sock: &mut UdpSocket, srv: &Server, budget: Int) -> Int
         handled = handled + 1;
         if answerable(data.byte_len(), port) {
           let now = clock.monotonic_nanos().unwrap_or(0);
-          let out = udp_bytes(&answer(&srv, &data, &host, now));
+          let (out, cut) = udp_bytes(&answer(&srv, &data, &host, now, &"udp"));
+          if cut {
+            note_truncated(&srv.tel);
+          }
           if out.byte_len() > 0 {
             match sock.send_to(&out, &host, port) {
               Ok(u) => {}
@@ -352,7 +413,7 @@ fn serve_conn(c: &Conn)
           match read_exact(&c.stream, len, &mut last, idle_ms) {
             Ok(body) => {
               let now = clock.monotonic_nanos().unwrap_or(0);
-              let a = answer(&c.srv, &body, &c.host, now);
+              let a = answer(&c.srv, &body, &c.host, now, &"tcp");
               let out = tcp_bytes(&a);
               if out.byte_len() > 0 {
                 let mut framed = Bytes.new();
@@ -489,6 +550,19 @@ pub fn serve_with(cfg: &ServerConfig, store: &Store, udp_budget: Int, tcp_budget
     return 0 - 1;
   }
   let srv = server_new(&cfg, store.clone());
+  return serve_server(&cfg, &srv, udp_budget, tcp_budget, &ready);
+}
+
+// 作ってある共有の状態（管理 API と同じストア・送出器を指す）で、UDP・TCP を待ち受けて応答する。戻り値は serve_with と同じ。
+pub fn serve_server(cfg: &ServerConfig, srv: &Server, udp_budget: Int, tcp_budget: Int, ready: &Sender<Int>) -> Int
+  intent "作ってある共有の状態で、UDP・TCP を待ち受けて応答する"
+  requires none
+  ensures none
+  effects clock, net.server, task
+{
+  if !config_ok(&cfg) {
+    return 0 - 1;
+  }
   return task.scope(|s| {
     match bind_udp(&cfg) {
       Ok(sock) => {
@@ -515,6 +589,23 @@ pub fn serve_with(cfg: &ServerConfig, store: &Store, udp_budget: Int, tcp_budget
       }
     }
   });
+}
+
+// 待ち受けのポートを開けるか（開いて、すぐ閉じる）。起動側が、開けない（使用中・権限不足）ときに、他の部品を始める前に失敗できるようにする。
+// 戻り値は 0（開ける）、UDP が開けなければ -2、TCP が開けなければ -3。
+pub fn ports_free(cfg: &ServerConfig) -> Int
+  intent "UDP・TCP の待ち受けのポートが開けるかを調べる"
+  requires none
+  ensures none
+  effects net.server
+{
+  return match bind_udp(&cfg) {
+    Ok(sock) => match bind_tcp(&cfg) {
+      Ok(l) => 0,
+      Err(e) => 0 - 3,
+    },
+    Err(e) => 0 - 2,
+  };
 }
 
 // 設定どおりに UDP・TCP の両方を待ち受け、止まらずに応答し続ける。戻るのは、設定が不正（-1）・待ち受けに失敗（-2）のときだけ。

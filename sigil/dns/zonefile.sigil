@@ -685,9 +685,9 @@ fn parse_rdata(rtype: Int, toks: &List<Tok>, start: Int, origin: &Bytes, no: Int
   return Ok(RData.Caa(flags, tag, value));
 }
 
-// レコードの行を 1 つ読んで足す。戻り値は足したレコードの数（重複なら 0）。
-fn add_line(z: &mut Zone, line: &Line, origin: &Bytes, last_owner: &mut Bytes) -> Result<Int, ZoneError>
-  intent "ゾーンファイルのレコードの行を読み、ゾーンに足す"
+// レコードの行を 1 つ読む。戻り値は所有者名・TTL（行に無ければ -1）・RDATA。
+fn parse_line(line: &Line, origin: &Bytes, last_owner: &mut Bytes) -> Result<(Bytes, Int, RData), ZoneError>
+  intent "ゾーンファイルのレコードの行を読み、所有者名・TTL・RDATA にする"
   requires none
   ensures none
   effects none
@@ -743,10 +743,45 @@ fn add_line(z: &mut Zone, line: &Line, origin: &Bytes, last_owner: &mut Bytes) -
     return Err(ZoneError.BadRdata(no));
   }
   let rdata = parse_rdata(rtype, &line.toks, i + 1, &origin, no)?;
+  return Ok((owner, ttl, rdata));
+}
+
+// レコードの行を 1 つ読んで足す。戻り値は足したレコードの数（重複なら 0）。
+fn add_line(z: &mut Zone, line: &Line, origin: &Bytes, last_owner: &mut Bytes) -> Result<Int, ZoneError>
+  intent "ゾーンファイルのレコードの行を読み、ゾーンに足す"
+  requires none
+  ensures none
+  effects none
+{
+  let (owner, parsed_ttl, rdata) = parse_line(&line, &origin, &mut last_owner)?;
+  let mut ttl = parsed_ttl;
   if ttl < 0 {
     ttl = z.default_ttl;
   }
   return zone_add(&mut z, &owner, ttl, rdata);
+}
+
+// 管理 API 用: レコードを 1 行だけ読む（ゾーンファイルの 1 行。所有者名から始まり、起点は origin）。TTL が行に無ければ default_ttl。
+pub fn parse_record(text: &String, origin: &Bytes, default_ttl: Int) -> Result<(Bytes, Int, RData), ZoneError>
+  intent "ゾーンファイルの 1 行のレコードを、所有者名・TTL・RDATA に読む"
+  requires none
+  ensures none
+  effects none
+{
+  if text.byte_len() > 65536 {
+    return Err(ZoneError.TooLarge);
+  }
+  let src = text.as_bytes();
+  let (line, next, next_no) = read_line(&src, 0, 1)?;
+  if line.toks.len() == 0 || line.indented || next < src.byte_len() {
+    return Err(ZoneError.Syntax(1));
+  }
+  let mut last_owner = Bytes.new();
+  let (owner, ttl, rdata) = parse_line(&line, &origin, &mut last_owner)?;
+  if ttl < 0 {
+    return Ok((owner, default_ttl, rdata));
+  }
+  return Ok((owner, ttl, rdata));
 }
 
 // ゾーンファイルを読んでゾーンを作る。origin はゾーンの起点、kind は種別、ttl は既定の TTL（None なら種別の既定。5〜86,400。$TTL で変えられる）。
@@ -1109,4 +1144,38 @@ pub fn export_zone(z: &Zone) -> Result<String, ZoneError>
     return Err(ZoneError.TooLarge);
   }
   return out.to_string_utf8().map_err(|e| ZoneError.BadValue);
+}
+
+// 管理 API 用: RDATA の値だけをゾーンファイルの表記にする（種別は rdata_type で別に得る）。
+pub fn rdata_text(rd: &RData) -> String
+  intent "RDATA の値をゾーンファイルの表記の文字列にする"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  push_rdata(&mut out, &rd);
+  return out.to_string_utf8().unwrap_or("");
+}
+
+// 管理 API 用: 種別番号の名前（9 種以外は空）。
+pub fn type_text(t: Int) -> String
+  intent "種別番号の名前を返す（9 種以外は空）"
+  requires none
+  ensures none
+  effects none
+{
+  return type_name(t);
+}
+
+// 管理 API 用: 名前を絶対名の表記（末尾が点）にする。
+pub fn name_text(n: &Bytes) -> String
+  intent "ワイヤー形式の名前を、絶対名の表記の文字列にする"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  push_name(&mut out, &n);
+  return out.to_string_utf8().unwrap_or("");
 }

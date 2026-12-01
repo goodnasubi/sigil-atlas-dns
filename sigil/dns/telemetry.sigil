@@ -1,0 +1,943 @@
+// ADR 0073 決定 5: sigil-argus-observe 適合の構造化ログ・メトリクスの送出（第 4 段）。
+//
+// - `component` は常に `sigil-atlas-dns`。ログは NDJSON 1 行 1 レコード、行は最大 64 KiB（Argus の `log_line` が
+//   メッセージを切り詰め、`truncated: true` を付ける）。
+// - 送信は問い合わせの処理をブロックしない: `emit_log` とメトリクスの更新はメモリ上の有界な待ち行列・カウンタを
+//   更新するだけで I/O をしない。待ち行列が満杯（行数または合計バイトの上限）なら記録を捨てて数える。
+// - 欠落は集計して、送信が回復した（次の `flush` が成功した）ときに `telemetry_dropped` の警告 1 行として報告する。
+//   報告が相手に届くまで（送信が失敗する間）は集計を保持する。
+// - メトリクスのラベルは有限集合（種別・rcode・トランスポート・理由・パース失敗の分類・ゾーン名）に限る。
+//   問い合わせ名・接続元アドレスは受け取る口自体を持たない。
+// - ログに載せるのは固定の事象コードと識別子（ゾーン名・操作者の sub）・数値・丸めた値だけ。レコードの値・秘密・トークンは
+//   引数として受け取る口自体を持たない。
+
+module dns.telemetry
+  targets server
+  trust none
+
+use argus_observe.Label;
+use argus_observe.Level;
+use argus_observe.Metric;
+use argus_observe.MetricKind;
+use argus_observe.label;
+use argus_observe.log_context;
+use argus_observe.log_line;
+use argus_observe.metric;
+use dns.jsonout.json_escape_str;
+
+pub struct Field {
+  key: String,
+  value: String,
+}
+
+pub struct QuerySeries {
+  qtype: String,
+  rcode: String,
+  transport: String,
+  metric: Metric,
+}
+
+pub struct NamedSeries {
+  name: String,
+  metric: Metric,
+}
+
+pub struct Metrics {
+  queries: List<QuerySeries>,
+  duration: Metric,
+  truncated: Metric,
+  refused: List<NamedSeries>,
+  zone_records: List<NamedSeries>,
+  parse_errors: List<NamedSeries>,
+  dropped_total: Metric,
+  heartbeat: Metric,
+}
+
+pub struct Telemetry {
+  component: String,
+  max_lines: Int,
+  max_bytes: Int,
+  lines: List<Bytes>,
+  queued_bytes: Int,
+  dropped_pending: Int,
+  dropped_all: Int,
+  metrics: Metrics,
+}
+
+// 問い合わせの系列の上限（種別 13 × rcode 7 × トランスポート 2 = 182 が有限集合の全体）。
+pub fn max_query_series() -> Int
+  intent "問い合わせの系列の数の上限"
+  requires none
+  ensures none
+  effects none
+{
+  return 256;
+}
+
+pub fn field(key: String, value: String) -> Field
+  intent "ログのレコードの文字列フィールドを 1 つ作る"
+  requires none
+  ensures none
+  effects none
+{
+  return Field { key: key, value: value };
+}
+
+// 応答時間のヒストグラムの境界（秒）。
+fn query_buckets() -> List<Float>
+  intent "問い合わせの所要時間のヒストグラムの固定の境界（秒）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut bounds = List.new();
+  bounds.push(0.0001);
+  bounds.push(0.001);
+  bounds.push(0.01);
+  bounds.push(0.1);
+  bounds.push(1.0);
+  return bounds;
+}
+
+fn refused_reasons() -> List<String>
+  intent "REFUSED の理由の有限集合"
+  requires none
+  ensures none
+  effects none
+{
+  let mut r = List.new();
+  r.push("out_of_zone");
+  r.push("acl");
+  r.push("axfr");
+  r.push("rate_limit");
+  return r;
+}
+
+fn build_metrics(component: &String) -> Option<Metrics>
+  intent "固定のメトリクスを作る。ラベルは有限集合に限る"
+  requires none
+  ensures none
+  effects none
+{
+  let no_labels = List.new();
+  let duration = make_metric(&component, &"atlas_dns_query_duration_seconds", MetricKind.Histogram(query_buckets()), &no_labels)?;
+  let truncated = make_metric(&component, &"atlas_dns_truncated_total", MetricKind.Counter, &no_labels)?;
+  let dropped = make_metric(&component, &"atlas_dns_telemetry_dropped_total", MetricKind.Counter, &no_labels)?;
+  let mut heartbeat = make_metric(&component, &"heartbeat_ping", MetricKind.Gauge, &no_labels)?;
+  let _ = heartbeat.record(1.0);
+  let mut refused = List.new();
+  let reasons = refused_reasons();
+  let mut i = 0;
+  while i < reasons.len() {
+    match reasons.get(i) {
+      Some(reason) => {
+        let m = make_metric(&component, &"atlas_dns_refused_total", MetricKind.Counter, &one_label(&"reason", &reason))?;
+        refused.push(NamedSeries { name: reason.clone(), metric: m });
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return Some(Metrics { queries: List.new(), duration: duration, truncated: truncated, refused: refused, zone_records: List.new(), parse_errors: List.new(), dropped_total: dropped, heartbeat: heartbeat });
+}
+
+pub fn new_telemetry(max_lines: Int, max_bytes: Int) -> Option<Telemetry>
+  intent "sigil-atlas-dns 用の送出器を作る（待ち行列は行数とバイト数で有界）"
+  requires none
+  ensures none
+  effects none
+{
+  if max_lines < 1 || max_bytes < 65537 {
+    return None;
+  }
+  let component = "sigil-atlas-dns";
+  let metrics = build_metrics(&component)?;
+  return Some(Telemetry { component: component, max_lines: max_lines, max_bytes: max_bytes, lines: List.new(), queued_bytes: 0, dropped_pending: 0, dropped_all: 0, metrics: metrics });
+}
+
+fn one_label(key: &String, value: &String) -> List<Label>
+  intent "Build a one-element label list."
+  requires none
+  ensures none
+  effects none
+{
+  let mut labels = List.new();
+  labels.push(label(key.clone(), value.clone()));
+  return labels;
+}
+
+fn make_metric(component: &String, name: &String, kind: MetricKind, labels: &List<Label>) -> Option<Metric>
+  intent "Create a metric; the names and labels are fixed here so a failure means a bug and yields None."
+  requires none
+  ensures none
+  effects none
+{
+  return metric(&component, &name, kind, &labels).ok();
+}
+
+fn two(n: Int) -> Bytes
+  intent "Format a non-negative number below 100 with two digits."
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  out.push(48 + n / 10 % 10);
+  out.push(48 + n % 10);
+  return out;
+}
+
+fn digits(n: Int, width: Int) -> Bytes
+  intent "Format a non-negative number with at least the given number of digits."
+  requires none
+  ensures none
+  effects none
+{
+  let mut rev = Bytes.new();
+  let mut v = n;
+  while v > 0 {
+    rev.push(48 + v % 10);
+    v = v / 10;
+  }
+  while rev.byte_len() < width {
+    rev.push(48);
+  }
+  let mut out = Bytes.new();
+  let mut i = rev.byte_len() - 1;
+  while i >= 0 {
+    out.push(rev.get(i).unwrap_or(48));
+    i = i - 1;
+  }
+  return out;
+}
+
+pub fn format_timestamp(ms: Int) -> String
+  intent "Format Unix milliseconds as the Argus UTC timestamp YYYY-MM-DDTHH:MM:SS.mmmZ."
+  requires none
+  ensures none
+  effects none
+{
+  let mut total = ms;
+  if total < 0 {
+    total = 0;
+  }
+  let days = total / 86400000;
+  let rest = total % 86400000;
+  let z = days + 719468;
+  let era = z / 146097;
+  let doe = z - era * 146097;
+  let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  let mut year = yoe + era * 400;
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  let mp = (5 * doy + 2) / 153;
+  let day = doy - (153 * mp + 2) / 5 + 1;
+  let mut month = mp + 3;
+  if mp >= 10 {
+    month = mp - 9;
+  }
+  if month <= 2 {
+    year = year + 1;
+  }
+  let mut out = digits(year, 4);
+  out.push(45);
+  out.extend(&two(month));
+  out.push(45);
+  out.extend(&two(day));
+  out.push(84);
+  out.extend(&two(rest / 3600000));
+  out.push(58);
+  out.extend(&two(rest / 60000 % 60));
+  out.push(58);
+  out.extend(&two(rest / 1000 % 60));
+  out.push(46);
+  out.extend(&digits(rest % 1000, 3));
+  out.push(90);
+  return out.to_string_utf8().unwrap_or("1970-01-01T00:00:00.000Z");
+}
+
+fn clip(text: &String, max: Int) -> String
+  intent "Cut a field value to at most max bytes at a character boundary."
+  requires none
+  ensures none
+  effects none
+{
+  let bytes = text.as_bytes();
+  if bytes.byte_len() <= max {
+    return text.clone();
+  }
+  let mut end = max;
+  while end > 0 && (bytes.get(end).unwrap_or(0) & 192) == 128 {
+    end = end - 1;
+  }
+  return bytes.slice(0, end).unwrap_or(Bytes.new()).to_string_utf8().unwrap_or("");
+}
+
+fn level_name(level: &Level) -> String
+  intent "Return a fixed level name."
+  requires none
+  ensures none
+  effects none
+{
+  return match level {
+    Level.Debug => "debug",
+    Level.Info => "info",
+    Level.Warn => "warn",
+    Level.Error => "error",
+    Level.Fatal => "fatal",
+  };
+}
+
+fn fields_json(fields: &List<Field>) -> Option<JsonValue>
+  intent "Encode at most eight string fields as a JSON object; None if there are none or the result is invalid."
+  requires none
+  ensures none
+  effects none
+{
+  if fields.len() == 0 {
+    return None;
+  }
+  let mut out = "{".as_bytes();
+  let mut i = 0;
+  while i < fields.len() && i < 8 {
+    match fields.get(i) {
+      Some(entry) => {
+        if i > 0 {
+          out.push(44);
+        }
+        out.push(34);
+        out.extend(&json_escape_str(&clip(&entry.key, 64)));
+        out.extend(&"\":\"".as_bytes());
+        out.extend(&json_escape_str(&clip(&entry.value, 512)));
+        out.push(34);
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  out.push(125);
+  return json.parse(&out).ok();
+}
+
+fn encode_line(component: &String, ts: &String, level: Level, msg: &String, fields: &List<Field>) -> Option<Bytes>
+  intent "Encode one NDJSON log line; a field set that does not fit is dropped before the whole record is."
+  requires none
+  ensures none
+  effects none
+{
+  let with_fields = log_context(None, None, None, None, fields_json(&fields));
+  match log_line(&ts, &component, level.clone(), &msg, &with_fields) {
+    Ok(line) => {
+      return Some(line.ndjson());
+    }
+    Err(_) => {}
+  }
+  let bare = log_context(None, None, None, None, None);
+  return match log_line(&ts, &component, level, &msg, &bare) {
+    Ok(line) => Some(line.ndjson()),
+    Err(_) => None,
+  };
+}
+
+fn note_dropped(t: &mut Telemetry, count: Int)
+  intent "Count lost records for the recovery report and the dropped metric."
+  requires none
+  ensures none
+  effects none
+{
+  t.dropped_pending = t.dropped_pending + count;
+  t.dropped_all = t.dropped_all + count;
+  let _ = t.metrics.dropped_total.record(to_float(count));
+}
+
+pub fn emit_log(t: &mut Telemetry, now_ms: Int, level: Level, msg: &String, fields: &List<Field>) -> Bool
+  intent "Queue one log record without blocking or I/O. Returns false if it was dropped because the queue is full."
+  requires none
+  ensures none
+  effects none
+{
+  let ts = format_timestamp(now_ms);
+  let component = t.component.clone();
+  match encode_line(&component, &ts, level, &msg, &fields) {
+    Some(bytes) => {
+      if t.lines.len() >= t.max_lines || t.queued_bytes + bytes.byte_len() > t.max_bytes {
+        note_dropped(&mut t, 1);
+        return false;
+      }
+      t.queued_bytes = t.queued_bytes + bytes.byte_len();
+      t.lines.push(bytes);
+      return true;
+    }
+    None => {
+      note_dropped(&mut t, 1);
+      return false;
+    }
+  }
+}
+
+pub fn pending_lines(t: &Telemetry) -> Int
+  intent "Return the number of queued log lines."
+  requires none
+  ensures none
+  effects none
+{
+  return t.lines.len();
+}
+
+pub fn pending_dropped(t: &Telemetry) -> Int
+  intent "Return the number of records lost since the last reported recovery."
+  requires none
+  ensures none
+  effects none
+{
+  return t.dropped_pending;
+}
+
+pub fn dropped_total(t: &Telemetry) -> Int
+  intent "Return the number of records lost since start."
+  requires none
+  ensures none
+  effects none
+{
+  return t.dropped_all;
+}
+
+fn append_metric_lines(batch: &mut Bytes, m: &Metric, ts: &String)
+  intent "Append the NDJSON samples of one metric."
+  requires none
+  ensures none
+  effects none
+{
+  match m.snapshot(&ts) {
+    Ok(lines) => {
+      let mut i = 0;
+      while i < lines.len() {
+        match lines.get(i) {
+          Some(line) => {
+            batch.extend(&line.ndjson());
+          }
+          None => {}
+        }
+        i = i + 1;
+      }
+    }
+    Err(_) => {}
+  }
+}
+
+// 問い合わせ 1 件を数える（種別・rcode・トランスポートの有限集合）と、所要時間を観測する。
+pub fn observe_query(t: &mut Telemetry, qtype: &String, rcode: &String, transport: &String, seconds: Float) -> Bool
+  intent "問い合わせの件数（種別・rcode・トランスポート）と所要時間を記録する"
+  requires none
+  ensures none
+  effects none
+{
+  let _ = t.metrics.duration.record(seconds);
+  let mut i = 0;
+  while i < t.metrics.queries.len() {
+    match t.metrics.queries.get_mut(i) {
+      Some(series) => {
+        if series.qtype == qtype && series.rcode == rcode && series.transport == transport {
+          return series.metric.record(1.0).is_ok();
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  if t.metrics.queries.len() >= max_query_series() {
+    return false;
+  }
+  let mut labels = one_label(&"qtype", &qtype);
+  labels.push(label("rcode", rcode.clone()));
+  labels.push(label("transport", transport.clone()));
+  match make_metric(&t.component, &"atlas_dns_queries_total", MetricKind.Counter, &labels) {
+    Some(m) => {
+      let mut created = m;
+      let ok = created.record(1.0).is_ok();
+      t.metrics.queries.push(QuerySeries { qtype: qtype.clone(), rcode: rcode.clone(), transport: transport.clone(), metric: created });
+      return ok;
+    }
+    None => {
+      return false;
+    }
+  }
+}
+
+pub fn observe_truncated(t: &mut Telemetry) -> Bool
+  intent "TC を立てた応答を数える"
+  requires none
+  ensures none
+  effects none
+{
+  return t.metrics.truncated.record(1.0).is_ok();
+}
+
+// REFUSED の理由（out_of_zone・acl・axfr・rate_limit）を数える。集合の外は数えない。
+pub fn observe_refused(t: &mut Telemetry, reason: &String) -> Bool
+  intent "REFUSED の理由ごとに数える（有限集合）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < t.metrics.refused.len() {
+    match t.metrics.refused.get_mut(i) {
+      Some(series) => {
+        if series.name == reason {
+          return series.metric.record(1.0).is_ok();
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+// パース失敗を分類（dns.qlog.parse_class のラベル）ごとに数える。分類の数は有限（18）なので、上限は 32 とする。
+pub fn observe_parse_error(t: &mut Telemetry, class: &String) -> Bool
+  intent "パース失敗を分類ごとに数える"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < t.metrics.parse_errors.len() {
+    match t.metrics.parse_errors.get_mut(i) {
+      Some(series) => {
+        if series.name == class {
+          return series.metric.record(1.0).is_ok();
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  if t.metrics.parse_errors.len() >= 32 {
+    return false;
+  }
+  match make_metric(&t.component, &"atlas_dns_parse_errors_total", MetricKind.Counter, &one_label(&"class", &class)) {
+    Some(m) => {
+      let mut created = m;
+      let ok = created.record(1.0).is_ok();
+      t.metrics.parse_errors.push(NamedSeries { name: class.clone(), metric: created });
+      return ok;
+    }
+    None => {
+      return false;
+    }
+  }
+}
+
+// ゾーンのレコード数のゲージ（ゾーン名ラベル。ゾーンは最大 64）。
+pub fn set_zone_records(t: &mut Telemetry, zone: &String, count: Int) -> Bool
+  intent "ゾーンのレコード数を記録する（ゾーン名ラベル。最大 64 ゾーン）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < t.metrics.zone_records.len() {
+    match t.metrics.zone_records.get_mut(i) {
+      Some(series) => {
+        if series.name == zone {
+          return series.metric.record(to_float(count)).is_ok();
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  if t.metrics.zone_records.len() >= 64 {
+    return false;
+  }
+  match make_metric(&t.component, &"atlas_dns_zone_records", MetricKind.Gauge, &one_label(&"zone", &zone)) {
+    Some(m) => {
+      let mut created = m;
+      let ok = created.record(to_float(count)).is_ok();
+      t.metrics.zone_records.push(NamedSeries { name: zone.clone(), metric: created });
+      return ok;
+    }
+    None => {
+      return false;
+    }
+  }
+}
+
+// 削除したゾーンの系列を外す。
+pub fn remove_zone_series(t: &mut Telemetry, zone: &String) -> Bool
+  intent "削除したゾーンのレコード数の系列を外す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut kept = List.new();
+  let mut removed = false;
+  let mut i = 0;
+  while i < t.metrics.zone_records.len() {
+    match t.metrics.zone_records.get(i) {
+      Some(series) => {
+        if series.name == zone {
+          removed = true;
+        } else {
+          kept.push(series.clone());
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  t.metrics.zone_records = kept;
+  return removed;
+}
+
+fn append_series(batch: &mut Bytes, list: &List<NamedSeries>, ts: &String)
+  intent "名前付きの系列のサンプルを足す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < list.len() {
+    match list.get(i) {
+      Some(series) => {
+        append_metric_lines(&mut batch, &series.metric, &ts);
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+}
+
+pub fn build_batch(t: &Telemetry, now_ms: Int) -> Bytes
+  intent "NDJSON のバッチを作る: 欠落の報告（あれば）・待ち行列のログ行・現在のメトリクスのサンプル"
+  requires none
+  ensures none
+  effects none
+{
+  let ts = format_timestamp(now_ms);
+  let mut batch = Bytes.new();
+  if t.dropped_pending > 0 {
+    let mut fields = List.new();
+    fields.push(field("dropped", decimal_text(t.dropped_pending)));
+    match encode_line(&t.component, &ts, Level.Warn, &"telemetry_dropped", &fields) {
+      Some(bytes) => {
+        batch.extend(&bytes);
+      }
+      None => {}
+    }
+  }
+  let mut i = 0;
+  while i < t.lines.len() {
+    match t.lines.get(i) {
+      Some(line) => {
+        batch.extend(&line);
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  let mut q = 0;
+  while q < t.metrics.queries.len() {
+    match t.metrics.queries.get(q) {
+      Some(series) => {
+        append_metric_lines(&mut batch, &series.metric, &ts);
+      }
+      None => {}
+    }
+    q = q + 1;
+  }
+  append_metric_lines(&mut batch, &t.metrics.duration, &ts);
+  append_metric_lines(&mut batch, &t.metrics.truncated, &ts);
+  append_series(&mut batch, &t.metrics.refused, &ts);
+  append_series(&mut batch, &t.metrics.zone_records, &ts);
+  append_series(&mut batch, &t.metrics.parse_errors, &ts);
+  append_metric_lines(&mut batch, &t.metrics.dropped_total, &ts);
+  append_metric_lines(&mut batch, &t.metrics.heartbeat, &ts);
+  return batch;
+}
+
+pub struct TelemetryBatch {
+  wire: Bytes,
+  lines: Int,
+  dropped: Int,
+}
+
+pub fn snapshot(t: &Telemetry, now_ms: Int) -> TelemetryBatch
+  intent "Snapshot the queue so the sender can release its lock during network I/O."
+  requires none
+  ensures none
+  effects none
+{
+  return TelemetryBatch { wire: build_batch(&t, now_ms), lines: t.lines.len(), dropped: t.dropped_pending };
+}
+
+pub fn acknowledge(t: &mut Telemetry, batch: &TelemetryBatch)
+  intent "Remove only acknowledged records and drops, preserving concurrent arrivals. The sender owns the single in-flight batch."
+  requires none
+  ensures none
+  effects none
+{
+  let mut remaining = List.new();
+  let mut bytes = 0;
+  let mut i = batch.lines;
+  while i < t.lines.len() {
+    match t.lines.get(i) {
+      Some(line) => {
+        bytes = bytes + line.byte_len();
+        remaining.push(line.clone());
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  t.lines = remaining;
+  t.queued_bytes = bytes;
+  t.dropped_pending = t.dropped_pending - batch.dropped;
+}
+
+pub fn flush(t: &mut Telemetry, now_ms: Int, sink: fn(&Bytes) -> Bool) -> Bool
+  intent "Send the batch to the Argus intake through the sink. On success the queue is emptied and the drop count is considered reported; on failure everything is kept for the next attempt."
+  requires none
+  ensures none
+  effects of(sink)
+{
+  let batch = snapshot(&t, now_ms);
+  if !sink(&batch.wire) {
+    return false;
+  }
+  acknowledge(&mut t, &batch);
+  return true;
+}
+
+pub fn decimal_text(n: Int) -> String
+  intent "Format a non-negative integer as decimal text."
+  requires none
+  ensures none
+  effects none
+{
+  return digits(n, 1).to_string_utf8().unwrap_or("0");
+}
+
+// ここから先は、サーバーと管理 API が共有する `Lock<TelemetryHub>` に対する薄い包み。ロックは短く持ち、I/O はしない。
+// 送出器を作れなかった場合（slot が空）は何もしない。ロックを取れなければ何もしない（問い合わせの処理を止めない）。
+
+// 共有の送出器を入れる箱。slot は 0 個（作れなかった）か 1 個。`Lock` の中で、参照を取って更新するための形。
+pub struct TelemetryHub {
+  slot: List<Telemetry>,
+}
+
+pub fn new_hub(max_lines: Int, max_bytes: Int) -> TelemetryHub
+  intent "共有の送出器の箱を作る（作れなければ空の箱）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut slot = List.new();
+  match new_telemetry(max_lines, max_bytes) {
+    Some(t) => {
+      slot.push(t);
+    }
+    None => {}
+  }
+  return TelemetryHub { slot: slot };
+}
+
+pub fn note_query(l: &Lock<TelemetryHub>, qtype: &String, rcode: &String, transport: &String, seconds: Float)
+  intent "問い合わせの件数と所要時間を共有の送出器に記録する"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  match l.acquire() {
+    Ok(guard) => {
+      let mut g = guard;
+      let hub = g.get_mut();
+      match hub.slot.get_mut(0) {
+        Some(t) => {
+          let _ = observe_query(&mut t, &qtype, &rcode, &transport, seconds);
+        }
+        None => {}
+      }
+    }
+    Err(e) => {}
+  }
+}
+
+pub fn note_truncated(l: &Lock<TelemetryHub>)
+  intent "TC を立てた応答を数える"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  match l.acquire() {
+    Ok(guard) => {
+      let mut g = guard;
+      let hub = g.get_mut();
+      match hub.slot.get_mut(0) {
+        Some(t) => {
+          let _ = observe_truncated(&mut t);
+        }
+        None => {}
+      }
+    }
+    Err(e) => {}
+  }
+}
+
+pub fn note_refused(l: &Lock<TelemetryHub>, reason: &String)
+  intent "REFUSED の理由を数える"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  match l.acquire() {
+    Ok(guard) => {
+      let mut g = guard;
+      let hub = g.get_mut();
+      match hub.slot.get_mut(0) {
+        Some(t) => {
+          let _ = observe_refused(&mut t, &reason);
+        }
+        None => {}
+      }
+    }
+    Err(e) => {}
+  }
+}
+
+pub fn note_parse_error(l: &Lock<TelemetryHub>, class: &String)
+  intent "パース失敗を分類ごとに数える"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  match l.acquire() {
+    Ok(guard) => {
+      let mut g = guard;
+      let hub = g.get_mut();
+      match hub.slot.get_mut(0) {
+        Some(t) => {
+          let _ = observe_parse_error(&mut t, &class);
+        }
+        None => {}
+      }
+    }
+    Err(e) => {}
+  }
+}
+
+pub fn note_zone_records(l: &Lock<TelemetryHub>, zone: &String, count: Int)
+  intent "ゾーンのレコード数を記録する"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  match l.acquire() {
+    Ok(guard) => {
+      let mut g = guard;
+      let hub = g.get_mut();
+      match hub.slot.get_mut(0) {
+        Some(t) => {
+          let _ = set_zone_records(&mut t, &zone, count);
+        }
+        None => {}
+      }
+    }
+    Err(e) => {}
+  }
+}
+
+pub fn note_zone_removed(l: &Lock<TelemetryHub>, zone: &String)
+  intent "削除したゾーンの系列を外す"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  match l.acquire() {
+    Ok(guard) => {
+      let mut g = guard;
+      let hub = g.get_mut();
+      match hub.slot.get_mut(0) {
+        Some(t) => {
+          let _ = remove_zone_series(&mut t, &zone);
+        }
+        None => {}
+      }
+    }
+    Err(e) => {}
+  }
+}
+
+pub fn note_log(l: &Lock<TelemetryHub>, now_ms: Int, level: Level, msg: &String, fields: &List<Field>)
+  intent "ログを 1 行、待ち行列に積む（I/O なし。満杯なら捨てて数える）"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  match l.acquire() {
+    Ok(guard) => {
+      let mut g = guard;
+      let hub = g.get_mut();
+      match hub.slot.get_mut(0) {
+        Some(t) => {
+          let _ = emit_log(&mut t, now_ms, level, &msg, &fields);
+        }
+        None => {}
+      }
+    }
+    Err(e) => {}
+  }
+}
+
+// 送出の準備: 共有の送出器から、いま送るバッチを取り出す（ロックは短く持ち、ネットワークの I/O はロックの外で行う）。
+pub fn hub_snapshot(l: &Lock<TelemetryHub>, now_ms: Int) -> Option<TelemetryBatch>
+  intent "共有の送出器のバッチ（ログ・メトリクス・欠落の報告）を取り出す"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  match l.acquire() {
+    Ok(guard) => {
+      let hub = guard.get();
+      return match hub.slot.get(0) {
+        Some(t) => Some(snapshot(&t, now_ms)),
+        None => None,
+      };
+    }
+    Err(e) => {
+      return None;
+    }
+  }
+}
+
+// 相手が受け取った（成功した）ときだけ、送ったぶんを待ち行列から外し、欠落の報告を済みにする。
+pub fn hub_acknowledge(l: &Lock<TelemetryHub>, batch: &TelemetryBatch)
+  intent "送ったバッチを待ち行列から外す"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  match l.acquire() {
+    Ok(guard) => {
+      let mut g = guard;
+      let hub = g.get_mut();
+      match hub.slot.get_mut(0) {
+        Some(t) => {
+          acknowledge(&mut t, &batch);
+        }
+        None => {}
+      }
+    }
+    Err(e) => {}
+  }
+}
+
+pub fn batch_wire(b: &TelemetryBatch) -> Bytes
+  intent "バッチの送信するバイト列"
+  requires none
+  ensures none
+  effects none
+{
+  return b.wire.clone();
+}

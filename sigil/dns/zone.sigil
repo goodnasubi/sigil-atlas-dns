@@ -747,3 +747,81 @@ pub fn zone_set_default_ttl(z: &mut Zone, ttl: Int) -> Result<Int, ZoneError>
   z.default_ttl = ttl;
   return Ok(ttl);
 }
+
+// ゾーンの全レコード（所有者名・TTL・RDATA）を、節の順に返す。
+pub fn zone_records(z: &Zone) -> List<(Bytes, Int, RData)>
+  intent "ゾーンの全レコードを節の順に並べて返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = List.new();
+  let mut i = 0;
+  while i < z.nodes.len() {
+    match z.nodes.get(i) {
+      Some(n) => {
+        let mut k = 0;
+        while k < n.rrs.len() {
+          match n.rrs.get(k) {
+            Some(r) => {
+              out.push((r.name.clone(), r.ttl, r.rdata.clone()));
+            }
+            None => {}
+          }
+          k = k + 1;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+// 1 つのレコードを除いたゾーンを作り直す。戻り値は（新しいゾーン, 除いた数 0 か 1）。元のゾーンは変えない。
+pub fn zone_without(z: &Zone, owner: &Bytes, rdata: &RData) -> Result<(Zone, Int), ZoneError>
+  intent "指定したレコードを除いたゾーンを作り直す（元のゾーンは変えない）"
+  requires none
+  ensures none
+  effects none
+{
+  let want_owner = lower(&owner);
+  let want_type = rdata_type(&rdata);
+  let want_bytes = rdata_bytes(&canon(&rdata)).map_err(|e| ZoneError.BadValue)?;
+  let mut fresh = zone_new(z.origin.clone(), z.kind.clone(), Some(z.default_ttl))?;
+  let mut removed = 0;
+  let all = zone_records(&z);
+  let mut i = 0;
+  while i < all.len() {
+    match all.get(i) {
+      Some(item) => {
+        let (name, ttl, rd) = item.clone();
+        let same = lower(&name) == want_owner && rdata_type(&rd) == want_type && rdata_bytes(&canon(&rd)).map_err(|e| ZoneError.BadValue)? == want_bytes;
+        if same {
+          removed = removed + 1;
+        } else {
+          zone_add(&mut fresh, &name, ttl, rd.clone())?;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return Ok((fresh, removed));
+}
+
+// ストアに入れられるゾーンの形か（起点の SOA が 1 つあり、起点に NS がある）。
+pub fn zone_check(z: &Zone) -> Result<Int, ZoneError>
+  intent "ゾーンが形として正しいか（起点の SOA と NS がある）を調べる"
+  requires none
+  ensures none
+  effects none
+{
+  if !z.has_soa {
+    return Err(ZoneError.MissingSoa);
+  }
+  if !has_apex_ns(&z) {
+    return Err(ZoneError.MissingNs);
+  }
+  return Ok(0);
+}

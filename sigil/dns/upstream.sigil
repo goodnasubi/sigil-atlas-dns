@@ -1,0 +1,108 @@
+// 内部の相手（argus-observe の取り込み口など）を、sigix の HTTP の枠組みと期限で呼ぶ。orchestra の同名の部品に基づく。
+
+module dns.upstream
+  targets server
+  trust none
+
+use dns.telemetry.decimal_text;
+use sigix.headers.Hdr;
+use sigix.headers.clean_name;
+use sigix.headers.clean_value;
+use sigix.headers.hdr;
+use sigix.headers.source;
+use sigix.proxy.forward;
+use sigix.routes.parse_settings;
+
+pub fn parse_request(wire: &Bytes) -> Option<HttpRequest>
+  intent "Parse a complete HTTP request with the standard limits."
+  requires none
+  ensures none
+  effects none
+{
+  let mut parser = http.parser(&http.default_limits());
+  return match parser.feed(&wire, 0) {
+    Ok(HttpProgress.Done(request, _)) => Some(request),
+    _ => None,
+  };
+}
+
+pub fn request_upstream(port: Int, method: &String, path: &String, cookie: &Option<Bytes>, body: &Bytes) -> Option<HttpResponse>
+  intent "Use sigix HTTP framing and deadlines to call a configured local service."
+  requires none
+  ensures none
+  effects clock, net.client, task
+{
+  let mut headers = List.new();
+  if method == "POST" {
+    headers.push(hdr(&"Content-Type", &"application/x-ndjson".as_bytes()));
+  }
+  match cookie {
+    Some(value) => {
+      headers.push(hdr(&"Cookie", &value));
+    }
+    None => {}
+  }
+  return exchange_upstream(port, &method, &path, &headers, &body, 1000);
+}
+
+pub fn exchange_upstream(port: Int, method: &String, path: &String, headers: &List<Hdr>, body: &Bytes, read_ms: Int) -> Option<HttpResponse>
+  intent "Call a local upstream through a bounded sigix transport."
+  requires none
+  ensures none
+  effects clock, net.client, task
+{
+  if port < 1 || port > 65535 || read_ms < 1 {
+    return None;
+  }
+  let path_bytes = path.as_bytes();
+  if path_bytes.get(0).unwrap_or(0) != 47 {
+    return None;
+  }
+  let mut i = 0;
+  while i < path_bytes.byte_len() {
+    let byte = path_bytes.get(i).unwrap_or(0);
+    if byte <= 32 || byte >= 127 || byte == 35 {
+      return None;
+    }
+    i = i + 1;
+  }
+  let mut wire = method.as_bytes();
+  wire.extend(&" ".as_bytes());
+  wire.extend(&path_bytes);
+  wire.extend(&" HTTP/1.1\r\nHost: localhost\r\n".as_bytes());
+  i = 0;
+  while i < headers.len() {
+    match headers.get(i) {
+      Some(header) => {
+        if !clean_name(&header.name) || !clean_value(&header.value) {
+          return None;
+        }
+        wire.extend(&header.name.as_bytes());
+        wire.extend(&": ".as_bytes());
+        wire.extend(&header.value);
+        wire.extend(&"\r\n".as_bytes());
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  if method == "POST" {
+    wire.extend(&"Content-Length: ".as_bytes());
+    wire.extend(&decimal_text(body.byte_len()).as_bytes());
+    wire.extend(&"\r\n".as_bytes());
+  }
+  wire.extend(&"\r\n".as_bytes());
+  wire.extend(&body);
+  let req = parse_request(&wire)?;
+  let mut config = "{\"routes\":[{\"prefix\":\"/\",\"type\":\"proxy\",\"backends\":[\"127.0.0.1:".as_bytes();
+  config.extend(&decimal_text(port).as_bytes());
+  config.extend(&"\"],\"host\":\"backend\"}]}".as_bytes());
+  let settings = parse_settings(&config).ok()?;
+  let route = settings.routes.get(0)?;
+  let mut indexes = List.new();
+  indexes.push(0);
+  let cursors = Lock.new(indexes);
+  let origin = source(false, &None);
+  let forwarded = forward(&req, &origin, &route, 0, &cursors, 500, read_ms, 2097152);
+  return Some(forwarded.res);
+}
