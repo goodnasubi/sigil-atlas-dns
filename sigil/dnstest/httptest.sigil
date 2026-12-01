@@ -181,6 +181,83 @@ fn socket_case() -> Result<Int, Int>
   return Ok(0);
 }
 
+// 管理状態をロックして POST を待たせ、実際に 30 秒の期限に達する経路を通す。
+fn non_put_timeout_case() -> Result<Int, Int>
+  intent "非 PUT の期限で空の 503 を返し、ロック解放後も期限切れの POST が保存されないことを確かめる"
+  requires none
+  ensures none
+  effects clock, env, fs, net, task
+{
+  let st = fresh_state(&"non-put-timeout")?;
+  let shared = SyncShared.new(Lock.new(st));
+  let now = clock.unix_seconds().unwrap_or(0);
+  let now_ms = now * 1000;
+  let op = bearer(&key(), &"sigil-atlas-dns", &op_id(), now, 600).ok_or(30)?;
+  let mut lines = List.new();
+  lines.push(op);
+  let zone = "$ORIGIN example.com.\n$TTL 300\n@ 3600 SOA ns1 hostmaster 1 7200 900 1209600 300\n@ NS ns1\nns1 A 192.0.2.53\n";
+  let setup = parse_request(&request_wire(&"PUT", &"/api/v1/zones/example.com", &lines, &zone)).ok_or(31)?;
+  if handle_http(shared.borrow(), &setup, now_ms).status() != 201 {
+    return Err(32);
+  }
+  let path = "/api/v1/zones/example.com/records";
+  let wire = request_wire(&"POST", &path, &lines, &"{\"name\":\"late\",\"type\":\"A\",\"value\":\"192.0.2.11\"}");
+  let get = parse_request(&request_wire(&"GET", &path, &lines, &"")).ok_or(33)?;
+  let before = handle_http(shared.borrow(), &get, now_ms);
+  if before.status() != 200 {
+    return Err(34);
+  }
+  let (reply, elapsed) = match shared.borrow().acquire() {
+    Ok(held) => task.scope(|s| {
+      let listener = net.listen(&"127.0.0.1", 0, 16).map_err(|e| 35)?;
+      let port = listener.local_port();
+      // 接続が成功してからサーバーを起動し、失敗時に accept を待ち続けないようにする。
+      let mut c = net.connect(&"127.0.0.1", port).map_err(|e| 37)?;
+      let server_state = shared.clone();
+      let h = s.spawn(move || serve_admin(&listener, &server_state, 1));
+      let start = clock.monotonic_nanos().unwrap_or(0);
+      let reply = match c.write_all(&wire) {
+        Ok(u) => read_n(&mut c, 65536, 40000),
+        Err(e) => Bytes.new(),
+      };
+      let elapsed = clock.monotonic_nanos().unwrap_or(0) - start;
+      if h.join() != 1 {
+        return Err(38);
+      }
+      return Ok((reply, elapsed));
+    }),
+    Err(e) => Err(36),
+  }?;
+  if elapsed < 30000000000 || elapsed >= 35000000000 {
+    return Err(39);
+  }
+  if !contains(&reply, &"HTTP/1.1 503") || !contains(&reply, &"content-length: 0\r\n") {
+    return Err(40);
+  }
+  let after = handle_http(shared.borrow(), &get, now_ms);
+  if after.status() != 200 || after.body() != before.body() {
+    return Err(41);
+  }
+  // 同じ POST をロックなしで実行し、要求自体は受理されることを確かめる。
+  let post = parse_request(&wire).ok_or(42)?;
+  if handle_http(shared.borrow(), &post, now_ms).status() != 201 {
+    return Err(43);
+  }
+  return Ok(0);
+}
+
+pub fn run_non_put_timeout() -> Int
+  intent "管理 API の非 PUT の期限を試験する"
+  requires none
+  ensures none
+  effects clock, env, fs, net, task
+{
+  return match non_put_timeout_case() {
+    Ok(u) => 0,
+    Err(c) => c,
+  };
+}
+
 pub fn run() -> Int
   intent "管理 API の HTTP の層の試験を順に実行する"
   requires none

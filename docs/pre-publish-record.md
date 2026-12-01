@@ -47,7 +47,7 @@ Atlas の既定は非特権ユーザーで `127.0.0.1:5300` の UDP と TCP を�
 
 2026-12-01 の Codex Cloud（Linux x86-64、Intel Xeon Platinum 8573C）で `CHECK_NATIVE=1 scripts/check.sh` を実行した結果、ハンドラーが応答コード 201 と 10,000 レコードを返すまでに 129,976 ms かかった。同じゾーンを実プロセスへ HTTP で送った試行では、146.064 秒後に本文が空の HTTP 503 が返った。
 
-[Issue #13](https://github.com/goodnasubi/sigil-atlas-dns/issues/13) の対応では、連続する短いレコードをまとめて保存し、管理 API の PUT のハンドラー期限を 120 秒にする。通し試験では、ループバックへの HTTP PUT で既存ゾーンを置き換えて 200 と 10,000 レコードを受け取ること、PUT の完了前に別の既存ゾーンと置き換え対象のゾーンが UDP・TCP で正しく答えることを検査する。PUT の所要時間と両ゾーンの DNS 応答時間の最大値をログに出す。強制終了後の復元は小さいゾーンの通し試験で、10,000 レコードの復元はネイティブ永続化試験で検査する。CI の暫定値は HTTP PUT 全体で 100 秒、DNS は 1 問い合わせにつき 5 秒。
+[Issue #13](https://github.com/goodnasubi/sigil-atlas-dns/issues/13) の対応では、連続する短いレコードをまとめて保存し、管理 API の PUT のハンドラー期限を 120 秒にする。通し試験では、ループバックへの HTTP PUT で既存ゾーンを置き換えて 200 と 10,000 レコードを受け取ること、PUT の完了前に別の既存ゾーンと置き換え対象のゾーンが UDP・TCP で正しく答えることを検査する。PUT の所要時間と両ゾーンの DNS 応答時間の最大値をログに出す。強制終了後の復元は小さいゾーンの通し試験で、10,000 レコードの復元はネイティブ永続化試験で検査する。CI の上限は既存ゾーンの置き換え PUT（HTTP 200）全体で 100 秒、DNS は 1 問い合わせにつき 5 秒。所有者の承認の判断材料に使った [PR #14 の CI ログ](https://github.com/goodnasubi/sigil-atlas-dns/actions/runs/46607268208)（head `725dbd5a`）では、本文送信を含む置き換え PUT が 36.385 秒で HTTP 200 を返した。100 秒の上限はこの実測値の約 2.7 倍だった。
 
 修正時に Codex Cloud で測った直接 HTTP PUT（ゾーン新規作成）の所要時間は、全チェック中 49.927 秒、空の DB で 61.136 秒、別の既存ゾーンがある DB で 63.453 秒だった。いずれも 10,000 レコード・4 MiB で 201 を返した。前段に使う固定版 sigix の `read_timeout_ms` は既定で 30 秒のため、同じ取り込みでも前段経由では応答待ちの期限を超えて失敗する場合がある。
 
@@ -66,3 +66,13 @@ Atlas の既定は非特権ユーザーで `127.0.0.1:5300` の UDP と TCP を�
 永続化の専用試験では、253 バイトの起点（ワイヤー形式で 255 バイト）と 3,000 バイトの payload を持つまとめ行を実際に保存し、読み直す。主キー 259 バイトと列の符号化分を含めた行は 3,298 バイトで、固定版 sigil-db の行上限 4,096 バイトまで 798 バイトの余裕がある。
 
 巻き戻しの確認では、現行版でまとめ行を作って DB を閉じ、同じ DB を現行版と PR #14 のベース `03acfb5c` の `load_all` で順に読んだ。現行版では復元に成功し、ベースでは `rdlen = -1` の判定で `Corrupt` を返した。
+
+## PR #14 の再レビュー後の確認（Issue #15）
+
+管理 API のハンドラー期限は全 PUT で 120 秒（ゾーン・レコードの置き換えと既定 TTL の更新を含む）、非 PUT で 30 秒。 [httptest.sigil](../sigil/dnstest/httptest.sigil) の `run_non_put_timeout()` は管理状態のロックを保持したまま、別のループバック TCP 接続でレコードを追加する POST を送り、30 秒以上 35 秒未満で本文が空の HTTP 503 を受け取ることを検査する。ロック解放後に GET し、レコード一覧が POST 前と一致することも検査する。
+
+固定版 Sigil の `task.timeout` は、期限に達すると子タスクを取り消し、子の停止と破棄の完了後に `None` を返す。取り消しは中断点で行われる。この試験ではロック取得待ちで停止し、解放後に POST が再開して保存されることはなかった。すでに完了した副作用は取り消しで巻き戻らない。 [Sigil ADR 0007 決定 3](https://github.com/goodnasubi/sigil/blob/9a4210c7ee5f7fcf9919d8b1af604506de528c24/docs/decisions/0007-concurrency-model.md)
+
+旧版からの復元には、PR #14 のベース `03acfb5c7e0470162b1e473140fa787bc1d26549` の `dns/atlas.sigil main` を固定版 Sigil と同じ固定依存でネイティブビルドして使った。旧版を空のディレクトリで起動し、`SMOKE_ZONE` に `large 900 TXT`（`a` から `l` まで、各文字を 255 回繰り返した文字列 12 個、RDATA は 3,072 バイト）を加えてゾーンを作成した（HTTP 201）。`PUT /api/v1/zones/example.org/default-ttl` に `{"ttl":600}` を送り（HTTP 200）、プロセスを停止し、生成された `main.db` と `wal.log` を [legacy-db.zip](../tests/fixtures/legacy-db.zip) に保存した。旧版はレコードを個別行と RDATA 断片で保存するため、DB にまとめ行は含まれない。
+
+[e2e_smoke.py](../tests/e2e_smoke.py) の `legacy_db_restore()` はこの DB を一時ディレクトリに展開して新版サーバーを起動する。管理 API で既定 TTL、5 件のレコードの ID と順序、A と TXT の名前・TTL・値を照合し、DNS/UDP の A と DNS/TCP の TXT 全体の応答を検査する。

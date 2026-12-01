@@ -9,6 +9,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
+from zipfile import ZipFile
 
 import base64, hashlib, hmac, http.client, json, os, signal, socket, struct, subprocess, sys, tempfile, time, urllib.error, urllib.request
 
@@ -176,7 +177,8 @@ def dense_zone():
 
 
 def dense_import(atlas, operator):
-    # 所有者の承認前の CI 用暫定値。HTTP は本文送信を含み、DNS は 1 問い合わせごとに測る。
+    # HTTP の CI 上限は既存ゾーンの置き換え PUT（200）に適用し、本文送信を含む。
+    # DNS の上限は 1 問い合わせごとに適用する。
     import_seconds = 100
     dns_seconds = 5
     path = "/api/v1/zones/dense.example.org"
@@ -225,7 +227,8 @@ def dense_import(atlas, operator):
         ("www.a.example.org", (new_address,)),
         ("www.dense.example.org", (old_address, new_address)),
     )
-    # 0.25 秒ごとに 4 件。送信元ごとの RRL（毎秒 20 件）の範囲内に収める。
+    # 0.25 秒ごとに 4 件（2 名前 × UDP・TCP）で最大毎秒 16 件。
+    # 送信元ごとの RRL（毎秒 20 件）までの余裕は 4 件なので、問い合わせを増やす際は注意する。
     longest = {name: {"UDP": 0.0, "TCP": 0.0} for name, _ in probes}
     old_seen = set()
     rounds = 0
@@ -249,10 +252,12 @@ def dense_import(atlas, operator):
                 rounds += 1
             done.wait(0.25)
         status, payload, elapsed = pending.result()
-    print(f"密なゾーンの HTTP PUT（本文送信を含む） {elapsed:.3f} 秒、HTTP {status}、CI 暫定上限 {import_seconds} 秒")
+    print(f"密なゾーンの置き換え HTTP PUT（本文送信を含む） {elapsed:.3f} 秒、HTTP {status}、CI 暫定上限 {import_seconds} 秒")
     expect(status == 200, f"密なゾーンの置き換え PUT が 200 を返す（実際は {status}, {elapsed:.3f} 秒）")
     expect(json.loads(payload)["records"] == 10000, "密なゾーンのレコード数は 10,000")
     expect(elapsed <= import_seconds, f"密なゾーンの PUT {elapsed:.3f} 秒 <= {import_seconds} 秒")
+    # 最初の問い合わせより前に PUT が完了しないことを前提とする。取り込みの高速化で
+    # 並行問い合わせの機会を確保できなくなったら、次の 2 条件を緩める。
     expect(rounds > 0, "PUT 完了前に両ゾーンが UDP・TCP に応答できる")
     expect(old_seen == {"UDP", "TCP"}, "置き換え中は旧ゾーンの A レコードに UDP・TCP で答える")
     for name, times in longest.items():
@@ -352,8 +357,49 @@ def expect(cond, what):
     print("ok:", what)
 
 
+def legacy_db_restore(exe):
+    # PR #14 のベース 03acfb5c の atlas-dns が生成した DB を、そのまま新版で開く。
+    fixture = Path(__file__).resolve().parent / "fixtures" / "legacy-db.zip"
+    with tempfile.TemporaryDirectory() as db:
+        with ZipFile(fixture) as archive:
+            archive.extractall(db)
+        atlas = Atlas(exe, db, free_port(), free_port())
+        path = "/api/v1/zones/example.org"
+        op = token(OP_ID)
+        try:
+            atlas.start()
+            status, body = call(atlas.admin_port, "GET", path, op)
+            zone = json.loads(body)
+            expect(status == 200 and zone["default_ttl"] == 600 and zone["records"] == 5,
+                   "旧版 DB のゾーン・既定 TTL・レコード数を復元")
+            status, body = call(atlas.admin_port, "GET", path + "/records", op)
+            records = json.loads(body)["records"]
+            expect(status == 200 and [record["id"] for record in records] == [1, 2, 3, 4, 5],
+                   "旧版 DB のレコード ID と順序を維持")
+            expect(records[3] == {"id": 4, "name": "www.example.org.", "type": "A",
+                                  "ttl": 300, "value": "192.0.2.10"},
+                   "旧版 DB の個別行の名前・TTL・A の値を復元")
+            strings = [ch * 255 for ch in "abcdefghijkl"]
+            expect(records[4] == {"id": 5, "name": "large.example.org.", "type": "TXT", "ttl": 900,
+                                  "value": " ".join(f'"{part}"' for part in strings)},
+                   "旧版 DB の複数の RDATA 断片を結合して TXT を復元")
+            msg = dns_request("www.example.org", 1)
+            reply = udp_exchange(atlas.dns_port, msg)
+            expect(struct.unpack_from(">6H", reply) == (0x1234, 0x8500, 1, 1, 0, 0)
+                   and reply[-4:] == socket.inet_aton("192.0.2.10"), "旧版 DB の A を DNS/UDP で応答")
+            msg = dns_request("large.example.org", 16)
+            with socket.create_connection(("127.0.0.1", atlas.dns_port), timeout=5) as stream:
+                reply = tcp_exchange(stream, msg)
+            wire = b"".join(b"\xff" + part.encode() for part in strings)
+            expect(struct.unpack_from(">6H", reply) == (0x1234, 0x8500, 1, 1, 0, 0)
+                   and reply.endswith(wire), "旧版 DB の TXT 全体を DNS/TCP で応答")
+        finally:
+            atlas.kill()
+
+
 def main():
     exe = os.path.abspath(sys.argv[1])
+    legacy_db_restore(exe)
     with tempfile.TemporaryDirectory() as db:
         a = Atlas(exe, os.path.join(db, "data"), free_port(), free_port())
         a.start()
