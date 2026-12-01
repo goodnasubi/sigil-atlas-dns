@@ -6,7 +6,9 @@
 使い方: e2e_smoke.py <atlas-dns の実行ファイル>
 密なゾーンの計測用データの生成: e2e_smoke.py --dense-zone <出力先>
 """
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 
 import base64, hashlib, hmac, http.client, json, os, signal, socket, struct, subprocess, sys, tempfile, time, urllib.error, urllib.request
 
@@ -73,9 +75,9 @@ def tcp_exchange(stream, msg):
     return read_exact(stream, size)
 
 
-def udp_exchange(port, msg):
+def udp_exchange(port, msg, timeout=5):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as stream:
-        stream.settimeout(5)
+        stream.settimeout(timeout)
         stream.connect(("127.0.0.1", port))
         stream.send(msg)
         return stream.recv(65535)
@@ -157,7 +159,7 @@ def chunked_put(atlas, path, operator, encoded):
         conn.close()
 
 
-def write_dense_zone(path):
+def dense_zone():
     base = with_origin(SMOKE_ZONE, "dense.example.org")
     # SOA、NS、A 2 件に、名前の異なる TXT 9,996 件を足す。
     txt_count = 9996
@@ -170,7 +172,98 @@ def write_dense_zone(path):
         records.append(f'r{i:04d} TXT "{"x" * 255}" "{"y" * (size - 255)}"\n')
     dense = (base + "".join(records)).encode()
     expect(len(dense) == IMPORT_LIMIT, "密なゾーンの取り込み試験は 4 MiB ちょうど")
-    Path(path).write_bytes(dense)
+    return dense
+
+
+def dense_import(atlas, operator):
+    # 所有者の承認前の CI 用暫定値。HTTP は本文送信を含み、DNS は 1 問い合わせごとに測る。
+    import_seconds = 100
+    dns_seconds = 5
+    path = "/api/v1/zones/dense.example.org"
+    body = dense_zone()
+    old_address = socket.inet_aton("192.0.2.20")
+    new_address = socket.inet_aton("192.0.2.10")
+    previous = with_origin(SMOKE_ZONE, "dense.example.org").replace("192.0.2.10", "192.0.2.20")
+    expect(call(atlas.admin_port, "PUT", path, operator, previous)[0] == 201,
+           "置き換え対象の既存ゾーンを作成できる")
+    sent = Event()
+    done = Event()
+
+    def put():
+        conn = http.client.HTTPConnection("127.0.0.1", atlas.admin_port, timeout=import_seconds)
+        start = time.monotonic()
+        try:
+            conn.request("PUT", path, body, {
+                "Authorization": f"Bearer {operator}",
+            })
+            sent.set()
+            with conn.getresponse() as response:
+                payload = response.read()
+                return response.status, payload, time.monotonic() - start
+        finally:
+            conn.close()
+            done.set()
+            sent.set()
+
+    def probe(protocol, msg):
+        if protocol == "UDP":
+            return udp_exchange(atlas.dns_port, msg, timeout=dns_seconds)
+        with socket.create_connection(("127.0.0.1", atlas.dns_port), timeout=dns_seconds) as stream:
+            return tcp_exchange(stream, msg)
+
+    def check_address(name, protocol, reply, addresses):
+        # 問い合わせの後に圧縮名の A レコードが 1 件だけあることを確認する。
+        question = dns_request(name, 1)
+        if (len(reply) != len(question) + 16
+                or struct.unpack_from(">6H", reply) != (0x1234, 0x8500, 1, 1, 0, 0)
+                or reply[12:len(question)] != question[12:]
+                or struct.unpack_from(">HHHIH", reply, len(question)) != (0xc00c, 1, 1, 300, 4)
+                or reply[-4:] not in addresses):
+            raise SystemExit(f"FAIL: {name} DNS/{protocol} が誤った A 応答を返した")
+
+    probes = (
+        ("www.a.example.org", (new_address,)),
+        ("www.dense.example.org", (old_address, new_address)),
+    )
+    # 0.25 秒ごとに 4 件。送信元ごとの RRL（毎秒 20 件）の範囲内に収める。
+    longest = {name: {"UDP": 0.0, "TCP": 0.0} for name, _ in probes}
+    old_seen = set()
+    rounds = 0
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(put)
+        expect(sent.wait(import_seconds), "密なゾーンの PUT 本文を送信できる")
+        while not done.is_set():
+            for name, addresses in probes:
+                msg = dns_request(name, 1)
+                for protocol in longest[name]:
+                    start = time.monotonic()
+                    reply = probe(protocol, msg)
+                    elapsed = time.monotonic() - start
+                    check_address(name, protocol, reply, addresses)
+                    if elapsed > dns_seconds:
+                        raise SystemExit(f"FAIL: {name} DNS/{protocol} {elapsed:.3f} 秒 > {dns_seconds} 秒")
+                    longest[name][protocol] = max(longest[name][protocol], elapsed)
+                    if reply[-4:] == old_address and not done.is_set():
+                        old_seen.add(protocol)
+            if not done.is_set():
+                rounds += 1
+            done.wait(0.25)
+        status, payload, elapsed = pending.result()
+    print(f"密なゾーンの HTTP PUT（本文送信を含む） {elapsed:.3f} 秒、HTTP {status}、CI 暫定上限 {import_seconds} 秒")
+    expect(status == 200, f"密なゾーンの置き換え PUT が 200 を返す（実際は {status}, {elapsed:.3f} 秒）")
+    expect(json.loads(payload)["records"] == 10000, "密なゾーンのレコード数は 10,000")
+    expect(elapsed <= import_seconds, f"密なゾーンの PUT {elapsed:.3f} 秒 <= {import_seconds} 秒")
+    expect(rounds > 0, "PUT 完了前に両ゾーンが UDP・TCP に応答できる")
+    expect(old_seen == {"UDP", "TCP"}, "置き換え中は旧ゾーンの A レコードに UDP・TCP で答える")
+    for name, times in longest.items():
+        print(f"密なゾーンの取り込み中の DNS（{rounds} 周） {name} 最大 UDP {times['UDP']:.3f} 秒、TCP {times['TCP']:.3f} 秒")
+    name = "www.dense.example.org"
+    msg = dns_request(name, 1)
+    for protocol in ("UDP", "TCP"):
+        check_address(name, protocol, probe(protocol, msg), (new_address,))
+    print("ok: PUT 完了後は新ゾーンの A レコードに UDP・TCP で答える")
+    expect(dns_query(atlas.dns_port, "r9995.dense.example.org", qtype=16, tcp=True) == (0, 1),
+           "取り込んだゾーンの末尾の TXT に答える")
 
 
 def response_boundaries(atlas, operator, zone):
@@ -275,7 +368,15 @@ def main():
         expect(call(a.admin_port, "PUT", "/api/v1/zones/example.org", op, zone)[0] == 201, "Operator がゾーンを作れる")
         expect(dns_query(a.dns_port, "www.example.org") == (0, 1), "UDP で答える")
         expect(dns_query(a.dns_port, "www.example.org", tcp=True) == (0, 1), "TCP で答える")
-        st, body = call(a.admin_port, "POST", "/api/v1/zones/example.org/records", op, json.dumps({"name": "api", "type": "A", "ttl": 120, "value": "192.0.2.77"}))
+        imported = "/api/v1/zones/example.org/records/4"
+        code, body = call(a.admin_port, "GET", imported, op)
+        expect(code == 200 and json.loads(body)["value"] == "192.0.2.10", "取り込んだレコードを ID で読める")
+        replacement = json.dumps({"name": "www", "type": "A", "value": "192.0.2.11"})
+        expect(call(a.admin_port, "PUT", imported, op, replacement)[0] == 200, "取り込んだレコードを同じ ID で更新できる")
+        code, body = call(a.admin_port, "GET", imported, op)
+        expect(code == 200 and json.loads(body)["value"] == "192.0.2.11", "更新したレコードを同じ ID で読める")
+        expect(dns_query(a.dns_port, "ns1.example.org") == (0, 1), "更新後も同じ行にあった隣のレコードに答える")
+        st, _ = call(a.admin_port, "POST", "/api/v1/zones/example.org/records", op, json.dumps({"name": "api", "type": "A", "ttl": 120, "value": "192.0.2.77"}))
         expect(st == 201, "レコードを足せる")
         expect(dns_query(a.dns_port, "api.example.org") == (0, 1), "足したレコードに答える")
         _, before = call(a.admin_port, "GET", "/api/v1/zones/example.org/zonefile", viewer)
@@ -311,10 +412,20 @@ def main():
             response_boundaries(boundary, op, zone)
         finally:
             boundary.kill()
+        dense = Atlas(exe, os.path.join(db, "dense"), free_port(), free_port())
+        try:
+            dense.start()
+            existing = with_origin(zone, "a.example.org")
+            expect(call(dense.admin_port, "PUT", "/api/v1/zones/a.example.org", op, existing)[0] == 201,
+                   "並行 DNS 確認用の既存ゾーンを作成できる")
+            dense_import(dense, op)
+        finally:
+            dense.kill()
     print("ALL OK")
 
 
-if len(sys.argv) == 3 and sys.argv[1] == "--dense-zone":
-    write_dense_zone(sys.argv[2])
-else:
-    main()
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--dense-zone":
+        Path(sys.argv[2]).write_bytes(dense_zone())
+    else:
+        main()

@@ -6,7 +6,8 @@
 //   dns_records (key bytes, owner bytes, rtype int, ttl int, rdlen int)        key = 起点（ワイヤー形式）＋ ID（4 バイト）
 //   dns_rdata   (key bytes, chunk bytes)                                       key = レコードの key ＋ 部分番号（4 バイト）
 // 起点のワイヤー形式は 0 バイトで終わる（自己区切り）ので、「起点＋ID」の範囲走査はそのゾーンのレコードだけに当たる。
-// RDATA は非圧縮のワイヤー形式で 3,000 バイトごとに分けて持つ（1 行の上限に収めるため）。
+// ゾーン全体の保存では、短いレコードを ID が連続する順に 1 行へまとめる（rdlen = -1）。
+// 従来の行と長いレコードの RDATA は、非圧縮のワイヤー形式で 3,000 バイトごとに分けて持つ。
 // レコードの値そのものはログに出さない。ここはログを持たない（出す側が決める）。
 
 module dns.persist
@@ -334,6 +335,9 @@ fn erase_record(database: &Database, tx: &mut Tx, origin: &Bytes, id: Int, rdlen
   effects fs
 {
   let _ = rel_delete(&database, &mut tx, &"dns_records", &Value.BytesVal(record_key(&origin, id))).map_err(|e| map_db_error(&e))?;
+  if rdlen == -1 {
+    return Ok(true);
+  }
   let limit = chunk_size();
   let parts = (rdlen + limit - 1) / limit;
   let mut part = 0;
@@ -342,6 +346,81 @@ fn erase_record(database: &Database, tx: &mut Tx, origin: &Bytes, id: Int, rdlen
     part = part + 1;
   }
   return Ok(true);
+}
+
+struct RecordBatch {
+  first: Int,
+  count: Int,
+  payload: Bytes,
+}
+
+// まとめた行の owner 列にレコード列、ttl 列に件数を持つ。
+fn write_batch(database: &Database, tx: &mut Tx, origin: &Bytes, batch: &RecordBatch) -> Result<Bool, PersistError>
+  intent "連続する ID の短いレコードを 1 行で保存する"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut row = List.new();
+  row.push(Value.BytesVal(record_key(&origin, batch.first)));
+  row.push(Value.BytesVal(batch.payload.clone()));
+  row.push(Value.IntVal(0));
+  row.push(Value.IntVal(batch.count));
+  row.push(Value.IntVal(-1));
+  return rel_insert(&database, &mut tx, &"dns_records", &row).map_err(|e| map_db_error(&e));
+}
+
+fn record_id(origin: &Bytes, row: &List<Value>) -> Result<Int, PersistError>
+  intent "ゾーン内のレコード行の主キーから先頭の ID を読む"
+  requires none
+  ensures none
+  effects none
+{
+  let key = bytes_at(&row, 0)?;
+  let olen = origin.byte_len();
+  if key.byte_len() != olen + 4 {
+    return Err(PersistError.Corrupt);
+  }
+  let id = key.get(olen).unwrap_or(0) * 16777216 + key.get(olen + 1).unwrap_or(0) * 65536 + key.get(olen + 2).unwrap_or(0) * 256 + key.get(olen + 3).unwrap_or(0);
+  return Ok(id);
+}
+
+// 各レコードは、所有者名の長さ・種別・TTL・RDATA 長（各 u32 BE）、所有者名、RDATA の順。
+fn read_batch(first: Int, row: &List<Value>) -> Result<List<StoredRecord>, PersistError>
+  intent "まとめた行のレコードを ID 順に復元する"
+  requires none
+  ensures none
+  effects none
+{
+  let payload = bytes_at(&row, 1)?;
+  let count = int_at(&row, 3)?;
+  if first < 1 || count < 1 || count > chunk_size() / 16 || first + count - 1 >= 4294967295 || payload.byte_len() > chunk_size() {
+    return Err(PersistError.Corrupt);
+  }
+  let mut out = List.new();
+  let mut pos = 0;
+  while out.len() < count {
+    let olen = payload.read_u32_be(pos).ok_or(PersistError.Corrupt)?;
+    let rtype = payload.read_u32_be(pos + 4).ok_or(PersistError.Corrupt)?;
+    let ttl = payload.read_u32_be(pos + 8).ok_or(PersistError.Corrupt)?;
+    let rdlen = payload.read_u32_be(pos + 12).ok_or(PersistError.Corrupt)?;
+    if olen < 1 || olen > 255 || ttl > 2147483647 || rdlen > 65535 {
+      return Err(PersistError.Corrupt);
+    }
+    let owner_start = pos + 16;
+    let rdata_start = owner_start + olen;
+    let end = rdata_start + rdlen;
+    let owner = payload.slice(owner_start, rdata_start).map_err(|e| PersistError.Corrupt)?;
+    let wire = payload.slice(rdata_start, end).map_err(|e| PersistError.Corrupt)?;
+    let rdata = decode_rdata(rtype, &wire).map_err(|e| PersistError.Corrupt)?;
+    let id = first + out.len();
+    out.push(StoredRecord { id: id, owner: owner, ttl: ttl, rdata: rdata });
+    pos = end;
+  }
+  if pos != payload.byte_len() {
+    return Err(PersistError.Corrupt);
+  }
+  return Ok(out);
 }
 
 // ゾーンの全レコードの行を、ID の昇順に返す。
@@ -357,18 +436,12 @@ fn scan_records(database: &Database, tx: &mut Tx, origin: &Bytes) -> Result<List
 }
 
 // 行 1 つから StoredRecord を復元する（RDATA の部分を集める）。
-fn read_record(database: &Database, tx: &mut Tx, origin: &Bytes, row: &List<Value>) -> Result<StoredRecord, PersistError>
+fn read_record(database: &Database, tx: &mut Tx, origin: &Bytes, id: Int, row: &List<Value>) -> Result<StoredRecord, PersistError>
   intent "レコードの行と RDATA の部分から StoredRecord を復元する"
   requires none
   ensures none
   effects fs
 {
-  let key = bytes_at(&row, 0)?;
-  let olen = origin.byte_len();
-  if key.byte_len() != olen + 4 {
-    return Err(PersistError.Corrupt);
-  }
-  let id = key.get(olen).unwrap_or(0) * 16777216 + key.get(olen + 1).unwrap_or(0) * 65536 + key.get(olen + 2).unwrap_or(0) * 256 + key.get(olen + 3).unwrap_or(0);
   let owner = bytes_at(&row, 1)?;
   let rtype = int_at(&row, 2)?;
   let ttl = int_at(&row, 3)?;
@@ -390,6 +463,109 @@ fn read_record(database: &Database, tx: &mut Tx, origin: &Bytes, row: &List<Valu
   }
   let rdata = decode_rdata(rtype, &wire).map_err(|e| PersistError.Corrupt)?;
   return Ok(StoredRecord { id: id, owner: owner, ttl: ttl, rdata: rdata });
+}
+
+fn read_zone_records(database: &Database, tx: &mut Tx, origin: &Bytes) -> Result<List<StoredRecord>, PersistError>
+  intent "まとめた行と従来の行を展開し、ゾーンの全レコードを ID 順に返す"
+  requires none
+  ensures none
+  effects fs
+{
+  let rows = scan_records(&database, &mut tx, &origin)?;
+  let mut records = List.new();
+  let mut last = 0;
+  let mut i = 0;
+  while i < rows.len() {
+    match rows.get(i) {
+      Some(row) => {
+        let first = record_id(&origin, &row)?;
+        if first <= last {
+          return Err(PersistError.Corrupt);
+        }
+        if int_at(&row, 4)? == -1 {
+          let batch = read_batch(first, &row)?;
+          let mut k = 0;
+          while k < batch.len() {
+            match batch.get(k) {
+              Some(rec) => {
+                records.push(rec.clone());
+              }
+              None => {
+                return Err(PersistError.Corrupt);
+              }
+            }
+            k = k + 1;
+          }
+          last = first + batch.len() - 1;
+        } else {
+          records.push(read_record(&database, &mut tx, &origin, first, &row)?);
+          last = first;
+        }
+      }
+      None => {
+        return Err(PersistError.Corrupt);
+      }
+    }
+    i = i + 1;
+  }
+  return Ok(records);
+}
+
+// ID 以下で最後の行が、レコード自身かそのレコードを含むまとめ行に当たる。
+fn row_covering(database: &Database, tx: &mut Tx, origin: &Bytes, id: Int) -> Result<(Int, List<Value>), PersistError>
+  intent "指定 ID を含む行を探す"
+  requires none
+  ensures none
+  effects fs
+{
+  if id < 1 || id >= 4294967295 {
+    return Err(PersistError.NotFound);
+  }
+  let hi = Some(Value.BytesVal(record_key(&origin, id)));
+  let lo = Some(Value.BytesVal(record_key(&origin, 1)));
+  let rows = rel_scan(&database, &mut tx, &"dns_records", &lo, &hi, &ScanOrder.Desc, 1).map_err(|e| map_db_error(&e))?;
+  match rows.get(0) {
+    Some(row) => {
+      let first = record_id(&origin, &row)?;
+      let mut count = 1;
+      if int_at(&row, 4)? == -1 {
+        count = int_at(&row, 3)?;
+      }
+      if id < first || id - first >= count {
+        return Err(PersistError.NotFound);
+      }
+      return Ok((first, row.clone()));
+    }
+    None => {
+      return Err(PersistError.NotFound);
+    }
+  }
+}
+
+// 個別の編集時は、対象を含む行だけを従来のレコード行へ展開する。
+fn erase_for_edit(database: &Database, tx: &mut Tx, origin: &Bytes, id: Int) -> Result<Bool, PersistError>
+  intent "指定 ID のレコードだけを消す。まとめた行に含まれていれば残りを個別の行にする"
+  requires none
+  ensures none
+  effects fs
+{
+  let (first, row) = row_covering(&database, &mut tx, &origin, id)?;
+  let rdlen = int_at(&row, 4)?;
+  if rdlen != -1 {
+    return erase_record(&database, &mut tx, &origin, id, rdlen);
+  }
+  let batch = read_batch(first, &row)?;
+  erase_record(&database, &mut tx, &origin, first, -1)?;
+  let mut i = 0;
+  while i < batch.len() {
+    let rec = batch.get(i).map(|r| r.clone()).ok_or(PersistError.Corrupt)?;
+    // 編集対象は削除済み。ほかのレコードだけを同じ ID で書き戻す。
+    if rec.id != id {
+      write_record(&database, &mut tx, &origin, rec.id, &rec.owner, rec.ttl, &rec.rdata)?;
+    }
+    i = i + 1;
+  }
+  return Ok(true);
 }
 
 fn need_row(database: &Database, tx: &mut Tx, table: &String, key: &Value, corrupt: Bool) -> Result<List<Value>, PersistError>
@@ -457,12 +633,11 @@ fn load_in_tx(database: &Database, tx: &mut Tx) -> Result<Store, PersistError>
         let kind = kind_of(int_at(&zrow, 1)?)?;
         let ttl = int_at(&zrow, 2)?;
         let mut z = zone_new(origin.clone(), kind, Some(ttl)).map_err(|e| PersistError.Corrupt)?;
-        let rows = scan_records(&database, &mut tx, &origin)?;
+        let rows = read_zone_records(&database, &mut tx, &origin)?;
         let mut ri = 0;
         while ri < rows.len() {
           match rows.get(ri) {
-            Some(row) => {
-              let rec = read_record(&database, &mut tx, &origin, &row)?;
+            Some(rec) => {
               zone_add(&mut z, &rec.owner, rec.ttl, rec.rdata.clone()).map_err(|e| PersistError.Corrupt)?;
             }
             None => {
@@ -553,18 +728,49 @@ fn write_zone(database: &Database, tx: &mut Tx, z: &Zone, now: Int, replace: Boo
     }
   }
   let all = zone_records(&z);
+  let mut batches = List.new();
+  let mut payload = Bytes.new();
+  let mut count = 0;
   let mut i = 0;
   while i < all.len() {
-    match all.get(i) {
-      Some(item) => {
-        let (owner, ttl, rd) = item.clone();
-        write_record(&database, &mut tx, &z.origin, i + 1, &owner, ttl, &rd)?;
+    let (owner, ttl, rd) = all.get(i).map(|r| r.clone()).ok_or(PersistError.Corrupt)?;
+    let wire = rdata_bytes(&rd).map_err(|e| PersistError.Zone(ZoneError.BadValue))?;
+    let size = 16 + owner.byte_len() + wire.byte_len();
+    if count > 0 && payload.byte_len() + size > chunk_size() {
+      batches.push(RecordBatch { first: i + 1 - count, count: count, payload: payload });
+      payload = Bytes.new();
+      count = 0;
+    }
+    if size > chunk_size() {
+      write_record(&database, &mut tx, &z.origin, i + 1, &owner, ttl, &rd)?;
+    } else {
+      payload.push_u32_be(owner.byte_len());
+      payload.push_u32_be(rdata_type(&rd));
+      payload.push_u32_be(ttl);
+      payload.push_u32_be(wire.byte_len());
+      payload.extend(&owner);
+      payload.extend(&wire);
+      count = count + 1;
+    }
+    i = i + 1;
+  }
+  if count > 0 {
+    batches.push(RecordBatch { first: i + 1 - count, count: count, payload: payload });
+  }
+  // 同じ長さの行が並ぶと、sigil-db の分割は同点なら左に少なく残す。
+  // ID の降順に挿入すると、その左側を次の行で埋められる。
+  // この順序による性能は固定版 sigil-db の分割規則に依存する。依存先を更新するときは取り込みを再計測する。
+  let mut b = batches.len();
+  while b > 0 {
+    b = b - 1;
+    match batches.get(b) {
+      Some(batch) => {
+        write_batch(&database, &mut tx, &z.origin, &batch)?;
       }
       None => {
         return Err(PersistError.Corrupt);
       }
     }
-    i = i + 1;
   }
   let row = zone_row(&z, all.len() + 1, created, now);
   if had {
@@ -586,12 +792,7 @@ fn erase_all_records(database: &Database, tx: &mut Tx, origin: &Bytes) -> Result
   while i < rows.len() {
     match rows.get(i) {
       Some(row) => {
-        let key = bytes_at(&row, 0)?;
-        let olen = origin.byte_len();
-        if key.byte_len() != olen + 4 {
-          return Err(PersistError.Corrupt);
-        }
-        let id = key.get(olen).unwrap_or(0) * 16777216 + key.get(olen + 1).unwrap_or(0) * 65536 + key.get(olen + 2).unwrap_or(0) * 256 + key.get(olen + 3).unwrap_or(0);
+        let id = record_id(&origin, &row)?;
         erase_record(&database, &mut tx, &origin, id, int_at(&row, 4)?)?;
       }
       None => {
@@ -737,8 +938,7 @@ fn remove_record_in(database: &Database, tx: &mut Tx, origin: &Bytes, id: Int, n
   effects fs
 {
   let zrow = need_row(&database, &mut tx, &"dns_zones", &Value.BytesVal(origin.clone()), false)?;
-  let row = need_row(&database, &mut tx, &"dns_records", &Value.BytesVal(record_key(&origin, id)), false)?;
-  erase_record(&database, &mut tx, &origin, id, int_at(&row, 4)?)?;
+  erase_for_edit(&database, &mut tx, &origin, id)?;
   let mut next = List.new();
   next.push(Value.BytesVal(origin.clone()));
   next.push(Value.IntVal(int_at(&zrow, 1)?));
@@ -776,21 +976,7 @@ fn list_in(database: &Database, tx: &mut Tx, origin: &Bytes) -> Result<List<Stor
   if zrow.is_none() {
     return Err(PersistError.NotFound);
   }
-  let rows = scan_records(&database, &mut tx, &origin)?;
-  let mut out = List.new();
-  let mut i = 0;
-  while i < rows.len() {
-    match rows.get(i) {
-      Some(row) => {
-        out.push(read_record(&database, &mut tx, &origin, &row)?);
-      }
-      None => {
-        return Err(PersistError.Corrupt);
-      }
-    }
-    i = i + 1;
-  }
-  return Ok(out);
+  return read_zone_records(&database, &mut tx, &origin);
 }
 
 // レコードを 1 つ読む。なければ NotFound。
@@ -815,8 +1001,12 @@ fn get_in(database: &Database, tx: &mut Tx, origin: &Bytes, id: Int) -> Result<S
   ensures none
   effects fs
 {
-  let row = need_row(&database, &mut tx, &"dns_records", &Value.BytesVal(record_key(&origin, id)), false)?;
-  return read_record(&database, &mut tx, &origin, &row);
+  let (first, row) = row_covering(&database, &mut tx, &origin, id)?;
+  if int_at(&row, 4)? == -1 {
+    let batch = read_batch(first, &row)?;
+    return batch.get(id - first).map(|r| r.clone()).ok_or(PersistError.Corrupt);
+  }
+  return read_record(&database, &mut tx, &origin, first, &row);
 }
 
 // レコードを置き換える（ID は変えない）。古い行と RDATA の部分を消し、新しい内容を同じ ID で書く。1 つのトランザクション。
@@ -841,8 +1031,7 @@ fn replace_record_in(database: &Database, tx: &mut Tx, origin: &Bytes, id: Int, 
   effects fs
 {
   let zrow = need_row(&database, &mut tx, &"dns_zones", &Value.BytesVal(origin.clone()), false)?;
-  let row = need_row(&database, &mut tx, &"dns_records", &Value.BytesVal(record_key(&origin, id)), false)?;
-  erase_record(&database, &mut tx, &origin, id, int_at(&row, 4)?)?;
+  erase_for_edit(&database, &mut tx, &origin, id)?;
   write_record(&database, &mut tx, &origin, id, &owner, ttl, &rdata)?;
   let mut next = List.new();
   next.push(Value.BytesVal(origin.clone()));

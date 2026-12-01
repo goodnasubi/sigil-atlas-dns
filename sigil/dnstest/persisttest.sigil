@@ -8,7 +8,17 @@ module dnstest.persisttest
   targets server
   trust none
 
+use db.database.begin_tx;
+use db.database.close_database;
+use db.database.open_database;
+use db.database.tx_commit;
+use db.limits.max_row_encoded_size;
+use db.relation.rel_get;
+use db.relation.rel_replace;
+use db.types.Value;
+use db.types.encode_row;
 use dns.encode.encode_message;
+use dns.encode.rdata_bytes;
 use dns.name.from_dotted;
 use dns.persist.PersistError;
 use dns.persist.PersistStore;
@@ -449,6 +459,194 @@ fn limits_case() -> Result<Int, Int>
   }
   close_store(again).map_err(|e| 80)?;
   return Ok(0);
+}
+
+fn batch_key(origin: &Bytes, id: Int) -> Value
+  intent "保存形式のレコード主キーを試験で組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  let mut key = origin.clone();
+  key.push_u32_be(id);
+  return Value.BytesVal(key);
+}
+
+fn txt_with_wire_size(size: Int) -> RData
+  intent "長さバイトを含む指定のワイヤー長の TXT を作る"
+  requires size >= 1
+  ensures none
+  effects none
+{
+  let mut strings = List.new();
+  let mut remaining = size;
+  while remaining > 0 {
+    let mut width = remaining - 1;
+    if width > 255 {
+      width = 255;
+    }
+    let mut part = Bytes.new();
+    while part.byte_len() < width {
+      part.push(120);
+    }
+    strings.push(part);
+    remaining = remaining - width - 1;
+  }
+  return RData.Txt(strings);
+}
+
+fn row_int(row: &List<Value>, index: Int) -> Option<Int>
+  intent "保存行の整数列を取り出す"
+  requires none
+  ensures none
+  effects none
+{
+  return match row.get(index) {
+    Some(Value.IntVal(value)) => Some(value),
+    _ => None,
+  };
+}
+
+// DB の実際の行を見て、3,000 バイトのバッチ、個別行、後続バッチの境界を固定する。
+fn check_batch_rows(path: &String, origin: &Bytes) -> Result<Bool, Int>
+  intent "最大の起点とバッチが収まることと長いレコード前後の ID を検査する"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut database = open_database(path.clone(), db_id()).map_err(|e| 10)?;
+  let mut tx = begin_tx(&mut database).map_err(|e| 11)?;
+  let first = rel_get(&database, &mut tx, &"dns_records", &batch_key(&origin, 1)).map_err(|e| 12)?.ok_or(13)?;
+  if row_int(&first, 3) != Some(4) || row_int(&first, 4) != Some(-1) {
+    return Err(15);
+  }
+  let payload_size = match first.get(1).map(|v| v.clone()) {
+    Some(Value.BytesVal(payload)) => payload.byte_len(),
+    _ => 0,
+  };
+  if payload_size != 3000 {
+    return Err(14);
+  }
+  let row = encode_row(&first).map_err(|e| 16)?;
+  if row.byte_len() > max_row_encoded_size() {
+    return Err(17);
+  }
+  let long = rel_get(&database, &mut tx, &"dns_records", &batch_key(&origin, 5)).map_err(|e| 18)?.ok_or(19)?;
+  if row_int(&long, 4) != Some(3001) {
+    return Err(20);
+  }
+  let tail = rel_get(&database, &mut tx, &"dns_records", &batch_key(&origin, 6)).map_err(|e| 21)?.ok_or(22)?;
+  if row_int(&tail, 3) != Some(2) || row_int(&tail, 4) != Some(-1) {
+    return Err(23);
+  }
+  tx_commit(&mut tx, &mut database).map_err(|e| 24)?;
+  close_database(database).map_err(|e| 25)?;
+  return Ok(true);
+}
+
+fn truncate_batch(path: &String, origin: &Bytes) -> Result<Bool, Int>
+  intent "末尾バッチの payload を 1 バイト切り詰めた行で置き換える"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut database = open_database(path.clone(), db_id()).map_err(|e| 40)?;
+  let mut tx = begin_tx(&mut database).map_err(|e| 41)?;
+  let key = batch_key(&origin, 6);
+  let tail = rel_get(&database, &mut tx, &"dns_records", &key).map_err(|e| 42)?.ok_or(43)?;
+  let payload = match tail.get(1).map(|v| v.clone()) {
+    Some(Value.BytesVal(bytes)) => bytes.slice(0, bytes.byte_len() - 1).map_err(|e| 44),
+    _ => Err(45),
+  }?;
+  let mut row = List.new();
+  row.push(key);
+  row.push(Value.BytesVal(payload));
+  row.push(Value.IntVal(0));
+  row.push(Value.IntVal(2));
+  row.push(Value.IntVal(-1));
+  rel_replace(&database, &mut tx, &"dns_records", &row).map_err(|e| 46)?;
+  tx_commit(&mut tx, &mut database).map_err(|e| 47)?;
+  close_database(database).map_err(|e| 48)?;
+  return Ok(true);
+}
+
+fn batch_case() -> Result<Int, Int>
+  intent "まとめ行の境界・途中の削除・混在した復元・破損の拒否を検査する"
+  requires none
+  ensures none
+  effects env, fs
+{
+  let path = path_in(&"batch");
+  // 63 + 63 + 63 + 61 + 区切り 3 = 253。ワイヤー形式は 255 バイト。
+  let origin = from_dotted(&"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd").map_err(|e| 1)?;
+  if origin.byte_len() != 255 {
+    return Err(2);
+  }
+  let mut z = zone_new(origin.clone(), ZoneKind.Public, Some(300)).map_err(|e| 3)?;
+  zone_add(&mut z, &origin, 300, RData.Soa(origin.clone(), origin.clone(), 1, 7200, 900, 1209600, 300)).map_err(|e| 4)?;
+  zone_add(&mut z, &origin, 300, RData.Ns(origin.clone())).map_err(|e| 5)?;
+  zone_add(&mut z, &origin, 300, RData.A(3221225985)).map_err(|e| 6)?;
+  // 4 件のヘッダーと所有者名に 4 × (16 + 255)、SOA・NS・A に 530 + 255 + 4 バイト。
+  zone_add(&mut z, &origin, 300, txt_with_wire_size(1127)).map_err(|e| 7)?;
+  zone_add(&mut z, &origin, 300, txt_with_wire_size(3001)).map_err(|e| 8)?;
+  zone_add(&mut z, &origin, 300, RData.A(3221225986)).map_err(|e| 9)?;
+  zone_add(&mut z, &origin, 300, RData.A(3221225987)).map_err(|e| 26)?;
+  let expected = zone_records(&z);
+  let mut st = open_at(&path).map_err(|e| 27)?;
+  create_zone(&mut st, &z, 1).map_err(|e| 28)?;
+  close_store(st).map_err(|e| 29)?;
+  check_batch_rows(&path, &origin)?;
+  let mut editing = open_at(&path).map_err(|e| 30)?;
+  remove_record(&mut editing, &origin, 3, 2).map_err(|e| 31)?;
+  close_store(editing).map_err(|e| 32)?;
+  let mut restored = open_at(&path).map_err(|e| 33)?;
+  let loaded = load_all(&mut restored).map_err(|e| 34)?;
+  let zone = zone_by_origin(&loaded, &origin).ok_or(35)?;
+  let loaded_records = zone_records(&zone);
+  let records = list_records(&mut restored, &origin).map_err(|e| 36)?;
+  if loaded_records.len() != 6 || records.len() != 6 {
+    return Err(37);
+  }
+  let mut i = 0;
+  while i < records.len() {
+    let mut id = i + 1;
+    if id >= 3 {
+      id = id + 1;
+    }
+    let rec = records.get(i).map(|r| r.clone()).ok_or(38)?;
+    let (owner, ttl, rdata) = expected.get(id - 1).map(|r| r.clone()).ok_or(38)?;
+    let actual = rdata_bytes(&rec.rdata).map_err(|e| 38)?;
+    let want = rdata_bytes(&rdata).map_err(|e| 38)?;
+    let (loaded_owner, loaded_ttl, loaded_rdata) = loaded_records.get(i).map(|r| r.clone()).ok_or(38)?;
+    let loaded_wire = rdata_bytes(&loaded_rdata).map_err(|e| 38)?;
+    if rec.id != id || rec.owner != owner || rec.ttl != ttl || actual != want || loaded_owner != owner || loaded_ttl != ttl || loaded_wire != want {
+      return Err(38);
+    }
+    i = i + 1;
+  }
+  close_store(restored).map_err(|e| 39)?;
+  truncate_batch(&path, &origin)?;
+  let mut broken = open_at(&path).map_err(|e| 49)?;
+  match load_all(&mut broken) {
+    Err(PersistError.Corrupt) => {}
+    _ => {
+      return Err(50);
+    }
+  }
+  close_store(broken).map_err(|e| 51)?;
+  return Ok(0);
+}
+
+pub fn run_batch() -> Int
+  intent "まとめ行の永続化試験を実行する"
+  requires none
+  ensures none
+  effects env, fs
+{
+  return match batch_case() {
+    Ok(_) => 0,
+    Err(code) => code,
+  };
 }
 
 pub fn run_fast() -> Int

@@ -121,6 +121,7 @@ TESTS=(
   "観測（ログ・メトリクス・問い合わせログの丸め）|dnstest/logtest.sigil|run|0"
   "管理 API（認証・ゾーン・レコード・上限・復元・ログ）|dnstest/admintest.sigil|run|0"
   "管理 API の HTTP の層と別ポート|dnstest/httptest.sigil|run|0"
+  "永続化（まとめ行の境界・削除・混在・破損）|dnstest/persisttest.sigil|run_batch|0"
   "永続化（復元・変更）|dnstest/persisttest.sigil|run_fast|0|eval"
   "永続化（復元・変更・上限 64 ゾーン・10,000 レコード）|dnstest/persisttest.sigil|run|0|native"
   "メッセージのファジング 128 件のダイジェスト|dnstest/fuzz.sigil|digest128|$EXP128"
@@ -183,7 +184,7 @@ else
   echo "note: ネイティブ出力の試験は省略した（Linux x86-64 と cc が要る）" >&2
 fi
 
-# 4b. 実プロセスでの通し試験（第 4 段）: 管理 API で作ったゾーンに DNS が答え、強制終了のあとも復元される。
+# 4b. 実プロセスでの通し試験。密なゾーンの HTTP PUT と同時の DNS 応答には時間の失敗条件も設ける。
 if [[ "$NATIVE" == "1" ]] && command -v python3 > /dev/null; then
   python3 tests/e2e_smoke.py --dense-zone "$TMP/dense.zone"
   DENSE_MS=$(run_native dnstest/admintest.sigil run_dense_import "$TMP/dense.zone")
@@ -192,7 +193,7 @@ if [[ "$NATIVE" == "1" ]] && command -v python3 > /dev/null; then
   (cd "$SIGIL_ROOT" && "$SIGIL" build --root . dns/atlas.sigil main -o "$TMP/atlas-dns" > "$TMP/build.log" 2>&1) || { cat "$TMP/build.log" >&2; fail "atlas-dns のビルド"; }
   python3 tests/e2e_smoke.py "$TMP/atlas-dns" > "$TMP/e2e.log" 2>&1 || { cat "$TMP/e2e.log" >&2; fail "実プロセスの通し試験"; }
   cat "$TMP/e2e.log"
-  ok "実プロセスの通し試験（管理 API・DNS・強制終了からの復元・応答サイズ境界）"
+  ok "実プロセスの通し試験（管理 API・DNS・強制終了からの復元・応答サイズ境界・密なゾーンの取り込み）"
 fi
 
 # 5. 独立した再実装（Python）によるダイジェストの照合。
