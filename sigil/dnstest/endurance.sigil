@@ -1,0 +1,177 @@
+// ADR 0073 第 5 段。仮想時間で 10 分、同じサーバーと TCP 接続枠を使い続ける。
+
+module dnstest.endurance
+  targets server
+  trust none
+
+use dns.decode.decode_message;
+use dns.idle.idle_expired;
+use dns.idle.idle_remaining_ms;
+use dns.server.Server;
+use dns.server.answer;
+use dns.server.connection_capacity;
+use dns.server.default_config;
+use dns.server.server_new;
+use dns.server.tcp_bytes;
+use dns.server.udp_bytes;
+use dns.types.RData;
+use dnstest.srvclient.query_bytes;
+use dnstest.srvdata.server_store;
+
+fn correct(wire: &Bytes, id: Int) -> Bool
+  intent "応答の ID・フラグ・回答データを確かめる"
+  requires none
+  ensures none
+  effects none
+{
+  match decode_message(&wire) {
+    Ok(m) => {
+      if m.header.id != id || m.header.flags != 34048 || m.answers.len() != 1 {
+        return false;
+      }
+      match m.answers.get(0) {
+        Some(rr) => {
+          match rr.rdata {
+            RData.A(ip) => {
+              return ip == 3221225994;
+            }
+            _ => {}
+          }
+        }
+        None => {}
+      }
+    }
+    Err(e) => {}
+  }
+  return false;
+}
+
+fn burst(srv: &Server, cap: &Capacity, start: Int) -> Int
+  intent "同じ送信元から UDP と TCP を合わせて毎秒 128 件、10 秒間問い合わせる"
+  requires none
+  ensures none
+  effects clock, task.share, task.suspend
+{
+  let mut sec = 0;
+  while sec < 10 {
+    let mut i = 0;
+    while i < 128 {
+      let now = start + sec * 1000000000 + i * 1000000000 / 128;
+      let id = sec * 128 + i;
+      let q = query_bytes(id, &"web.example.com", 1, 0 - 1);
+      let mut wire = Bytes.new();
+      if i % 2 == 0 {
+        let (bytes, cut) = udp_bytes(&answer(&srv, &q, &"192.0.2.1", now, &"udp"));
+        wire = bytes;
+      } else {
+        wire = tcp_bytes(&answer(&srv, &q, &"192.0.2.1", now, &"tcp"));
+      }
+      if i < 20 {
+        if !correct(&wire, id) {
+          return 1;
+        }
+      } else {
+        if wire.byte_len() != 0 {
+          return 2;
+        }
+      }
+      i = i + 1;
+    }
+    // 同じ窓の別の接続元は、一つ目の接続元が上限でも答えられる。
+    let other = query_bytes(4321, &"web.example.com", 1, 0 - 1);
+    let (wire, cut) = udp_bytes(&answer(&srv, &other, &"192.0.2.2", start + sec * 1000000000 + 999999999, &"udp"));
+    if !correct(&wire, 4321) {
+      return 3;
+    }
+    if !cap.try_acquire().is_none() {
+      return 4;
+    }
+    sec = sec + 1;
+  }
+  return 0;
+}
+
+fn hold_and_expire(srv: &Server, cap: &Capacity, start: Int) -> Int
+  intent "負荷中はアイドル中の 255 枠を保持し、期限を過ぎて返却する"
+  requires none
+  ensures none
+  effects clock, task.share, task.suspend
+{
+  let mut idle = List.new();
+  let mut i = 0;
+  while i < 255 {
+    match cap.try_acquire() {
+      Some(permit) => {
+        idle.push(permit);
+      }
+      None => {
+        return 5;
+      }
+    }
+    i = i + 1;
+  }
+  let code = burst(&srv, &cap, start);
+  if code != 0 {
+    return code;
+  }
+  let deadline = start + 10000000000;
+  let idle_ns = srv.tcp_idle_ms * 1000000;
+  if idle_expired(start, deadline, idle_ns) || idle_remaining_ms(start, deadline - 1, idle_ns) != 1 || !cap.try_acquire().is_none() {
+    return 6;
+  }
+  if !idle_expired(start, deadline + 1, idle_ns) || idle_remaining_ms(start, deadline + 1, idle_ns) != 0 {
+    return 7;
+  }
+  // 読み取りループが期限で終わると、同様にアイドル接続の枠が値の破棄で返る。
+  return 0;
+}
+
+pub fn run() -> Int
+  intent "注入された単調時計から 10 分の仮想時間を作り、応答と接続制限を検証する"
+  requires none
+  ensures none
+  effects clock, task.share, task.suspend
+{
+  let injected = clock.monotonic_nanos().unwrap_or(0);
+  // Rust ハーネスが注入した時刻を確認し、計測終了時刻を基点に問い合わせの時刻を進める。
+  if injected != 3600000000000 {
+    return 8;
+  }
+  match server_store() {
+    Ok(store) => {
+      let srv = server_new(&default_config(), store);
+      return match connection_capacity(&srv) {
+        Some(cap) => run_with_capacity(&srv, &cap, injected),
+        None => 10,
+      };
+    }
+    Err(e) => {
+      return 9;
+    }
+  }
+}
+
+fn run_with_capacity(srv: &Server, cap: &Capacity, injected: Int) -> Int
+  intent "256 の TCP 接続枠で仮想 10 分間問い合わせを処理する"
+  requires none
+  ensures none
+  effects clock, task.share, task.suspend
+{
+  match cap.try_acquire() {
+    Some(active) => {
+      // 継続して問い合わせる TCP 接続は、アイドル接続の入れ替え中も枠を保持する。
+      let mut start = injected - 600000000060;
+      while start < injected - 1 {
+        let code = hold_and_expire(&srv, &cap, start);
+        if code != 0 {
+          return code;
+        }
+        start = start + 10000000001;
+      }
+    }
+    None => {
+      return 11;
+    }
+  }
+  return 0;
+}

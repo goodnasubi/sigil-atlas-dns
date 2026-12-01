@@ -72,9 +72,16 @@ pub fn fit_udp(resp: &Message, limit: Int) -> Result<(Bytes, Bool), WireError>
   ensures none
   effects none
 {
-  let full = encode_message(&resp, true)?;
-  if full.byte_len() <= limit {
-    return Ok((full, false));
+  match encode_message(&resp, true) {
+    Ok(full) => {
+      if full.byte_len() <= limit {
+        return Ok((full, false));
+      }
+    }
+    Err(WireError.MessageTooLarge) => {}
+    Err(e) => {
+      return Err(e);
+    }
   }
   let cut = truncated(&resp);
   let small = encode_message(&cut, true)?;
