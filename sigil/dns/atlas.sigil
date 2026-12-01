@@ -142,13 +142,14 @@ struct Connection {
 }
 
 // 分割転送の付加分を含む符号化本文にも上限を設ける。
+// 管理 API のハンドラーには、密なゾーンを永続化できる実行時間を確保する。
 fn admin_http_limits() -> HttpLimits
-  intent "管理 API の本文と符号化本文の上限を設定する"
+  intent "管理 API の本文上限とハンドラー期限を設定する"
   requires none
   ensures none
   effects none
 {
-  return http.default_limits().with_body(max_body()).with_encoded_body(max_body() * 2);
+  return http.default_limits().with_body(max_body()).with_encoded_body(max_body() * 2).with_handler_ms(120000);
 }
 
 // 管理 API の待ち受けのループ。接続ごとに別のルートで処理する。budget 個の接続を受け付けて戻る（負なら戻らない）。
