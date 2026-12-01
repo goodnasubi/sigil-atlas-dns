@@ -46,3 +46,5 @@ Atlas の既定は非特権ユーザーで `127.0.0.1:5300` の UDP と TCP を�
 ネイティブにビルドした [admintest.sigil](../sigil/dnstest/admintest.sigil) の `run_dense_import()` から管理 API の PUT ハンドラーを呼び、10,000 レコード（SOA、NS、A 2 件、TXT 9,996 件）、4,194,304 バイトのゾーンを取り込む。HTTP の通信と接続期限の影響を受けずに、要求の組み立て、認証、解析、永続化、応答生成の時間を単調時計で測る。応答コード 201 とレコード数を検査する。所要時間は閾値を設けず `scripts/check.sh` のログにミリ秒単位で残す。
 
 2026-12-01 の Codex Cloud（Linux x86-64、Intel Xeon Platinum 8573C）で `CHECK_NATIVE=1 scripts/check.sh` を実行した結果、ハンドラーが応答コード 201 と 10,000 レコードを返すまでに 129,976 ms かかった。同じゾーンを実プロセスへ HTTP で送った試行では、146.064 秒後に本文が空の HTTP 503 が返った。
+
+P2-7 の対応範囲は計測までとし、取り込みの許容時間は [Issue #13](https://github.com/goodnasubi/sigil-atlas-dns/issues/13) で追跡する。
