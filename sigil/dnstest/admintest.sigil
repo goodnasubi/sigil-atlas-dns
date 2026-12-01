@@ -674,3 +674,39 @@ fn run_all() -> Result<Int, Int>
   }
   return Ok(0);
 }
+
+pub fn run_dense_import(path: Path) -> Int
+  intent "4 MiB のゾーンを管理 API に取り込み、所要時間（ミリ秒）または負のエラー番号を返す"
+  requires none
+  ensures none
+  effects clock, env, fs, task.share, task.suspend
+{
+  return match dense_import(&path) {
+    Ok(ms) => ms,
+    Err(code) => 0 - code,
+  };
+}
+
+fn dense_import(path: &Path) -> Result<Int, Int>
+  intent "管理 API の PUT で 10,000 レコードを取り込む時間を測る"
+  requires none
+  ensures none
+  effects clock, env, fs, task.share, task.suspend
+{
+  let body = fs.read(&path).map_err(|e| 2)?;
+  if body.byte_len() != 4194304 {
+    return Err(3);
+  }
+  let mut st = fresh_state(&"dense").map_err(|e| 4)?;
+  let op = bearer(&key(), &"sigil-atlas-dns", &op_id(), 1000, 600).ok_or(5)?;
+  let start = clock.monotonic_nanos().ok_or(6)?;
+  let reply = call(&mut st, &"PUT", &"/api/v1/zones/dense.example.org", &Some(op), &body, 1005000);
+  let end = clock.monotonic_nanos().ok_or(7)?;
+  if reply.status != 201 {
+    return Err(reply.status);
+  }
+  if !contains(&reply.body, &"\"records\":10000") {
+    return Err(8);
+  }
+  return Ok((end - start) / 1000000);
+}

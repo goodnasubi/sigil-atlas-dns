@@ -122,7 +122,7 @@ fn hold_and_expire(srv: &Server, cap: &Capacity, start: Int) -> Int
   if !idle_expired(start, deadline + 1, idle_ns) || idle_remaining_ms(start, deadline + 1, idle_ns) != 0 {
     return 7;
   }
-  // 読み取りループが期限で終わると、同様にアイドル接続の枠が値の破棄で返る。
+  // 期限判定後に試験が permit を破棄し、Capacity の枠の返却を確認する。
   return 0;
 }
 

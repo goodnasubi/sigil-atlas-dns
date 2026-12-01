@@ -17,6 +17,16 @@ trap 'rm -rf "$TMP"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 ok() { echo "ok: $*"; }
 
+# ネイティブ必須の環境では、通し試験の前提も最初に確認する。
+NATIVE=${CHECK_NATIVE:-auto}
+if [[ "$NATIVE" == "auto" ]]; then
+  if [[ "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" ]] && command -v cc > /dev/null; then NATIVE=1; else NATIVE=0; fi
+fi
+if [[ "${CHECK_NATIVE:-auto}" == "1" ]]; then
+  command -v cc > /dev/null || fail "CHECK_NATIVE=1 には cc が必要"
+  command -v python3 > /dev/null || fail "CHECK_NATIVE=1 には python3 が必要"
+fi
+
 # 1. 固定先の検査
 PIN=$(tr -d '[:space:]' < SIGIL_COMMIT)
 [[ "$PIN" =~ ^[0-9a-f]{40}$ ]] || fail "SIGIL_COMMIT が 40 桁の 16 進数ではない: '$PIN'"
@@ -157,15 +167,11 @@ cargo build --manifest-path "$HARNESS/Cargo.toml" --release --locked --quiet --t
 ok "耐久試験（評価器、仮想 10 分）"
 
 # ネイティブ出力（Linux x86-64 で cc がある場合）。評価器と同じ結果になること。
-NATIVE=${CHECK_NATIVE:-auto}
-if [[ "$NATIVE" == "auto" ]]; then
-  if [[ "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" ]] && command -v cc > /dev/null; then NATIVE=1; else NATIVE=0; fi
-fi
 if [[ "$NATIVE" == "1" ]]; then
-  run_native() { # $1=ファイル $2=関数
+  run_native() { # $1=ファイル $2=関数 $3...=関数の引数
     local exe="$TMP/native_$(basename "$1" .sigil)_$2" out
     (cd "$SIGIL_ROOT" && "$SIGIL" build --root . "$1" "$2" -o "$exe" > "$TMP/build.log" 2>&1) || { cat "$TMP/build.log" >&2; fail "$1 $2 のネイティブ出力のビルド"; }
-    out=$(ATLAS_TEST_DB=$(mktemp -d -p "$TMP") timeout 900 "$exe" 2>&1) || fail "$1 $2（ネイティブ）が異常終了またはタイムアウト: $out"
+    out=$(ATLAS_TEST_DB=$(mktemp -d -p "$TMP") timeout 900 "$exe" "${@:3}" 2>&1) || fail "$1 $2（ネイティブ）が異常終了またはタイムアウト: $out"
     echo "$out"
   }
   for t in "${TESTS[@]}"; do
@@ -179,8 +185,13 @@ fi
 
 # 4b. 実プロセスでの通し試験（第 4 段）: 管理 API で作ったゾーンに DNS が答え、強制終了のあとも復元される。
 if [[ "$NATIVE" == "1" ]] && command -v python3 > /dev/null; then
+  python3 tests/e2e_smoke.py --dense-zone "$TMP/dense.zone"
+  DENSE_MS=$(run_native dnstest/admintest.sigil run_dense_import "$TMP/dense.zone")
+  [[ "$DENSE_MS" =~ ^[0-9]+$ ]] || fail "密なゾーンの取り込み: $DENSE_MS"
+  ok "密なゾーンの取り込み（10,000 レコード、4,194,304 バイト、管理 API のハンドラー）: $DENSE_MS ms"
   (cd "$SIGIL_ROOT" && "$SIGIL" build --root . dns/atlas.sigil main -o "$TMP/atlas-dns" > "$TMP/build.log" 2>&1) || { cat "$TMP/build.log" >&2; fail "atlas-dns のビルド"; }
   python3 tests/e2e_smoke.py "$TMP/atlas-dns" > "$TMP/e2e.log" 2>&1 || { cat "$TMP/e2e.log" >&2; fail "実プロセスの通し試験"; }
+  cat "$TMP/e2e.log"
   ok "実プロセスの通し試験（管理 API・DNS・強制終了からの復元・応答サイズ境界）"
 fi
 

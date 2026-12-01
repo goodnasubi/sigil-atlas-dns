@@ -4,12 +4,17 @@
 ネイティブにビルドした atlas-dns を起動し、管理 API（別ポート）でゾーン・レコードを作り、DNS（UDP・TCP）が答えること、
 認証の否定（未認証 401・権限不足 403・audience 違い 401）、プロセスを強制終了（SIGKILL）して再起動しても同じ応答が返ること（復元）を確かめる。
 使い方: e2e_smoke.py <atlas-dns の実行ファイル>
+密なゾーンの計測用データの生成: e2e_smoke.py --dense-zone <出力先>
 """
+from pathlib import Path
+
 import base64, hashlib, hmac, http.client, json, os, signal, socket, struct, subprocess, sys, tempfile, time, urllib.error, urllib.request
 
 KEY = b"01234567890123456789012345678901"
 OP_ID = b"0123456789012345"
 VIEWER_ID = b"abcdefghijklmnop"
+IMPORT_LIMIT = 4 * 1024 * 1024
+SMOKE_ZONE = "$ORIGIN example.org.\n$TTL 300\n@ 3600 SOA ns1 hostmaster 1 7200 900 1209600 300\n@ NS ns1\nns1 A 192.0.2.53\nwww A 192.0.2.10\n"
 
 
 def b64(data):
@@ -89,19 +94,83 @@ def dns_query(port, name, qtype=1, tcp=False):
 
 def import_boundary(atlas, operator, zone):
     path = "/api/v1/zones/size.example.org"
-    zone = zone.replace("$ORIGIN example.org.", "$ORIGIN size.example.org.") + ";"
-    limit = 4 * 1024 * 1024
-    exact = zone.ljust(limit, "x")
-    expect(len(exact.encode()) == limit, "取り込み試験は 4 MiB ちょうど")
-    expect(call(atlas.admin_port, "PUT", path, operator, exact)[0] == 201, "4 MiB のゾーンを受理")
+    zone = with_origin(zone, "size.example.org")
+    exact = (zone + ";").encode().ljust(IMPORT_LIMIT, b"x")
+    expect(len(exact) == IMPORT_LIMIT, "取り込み試験は 4 MiB ちょうど")
+    status = chunked_put(atlas, path, operator, chunk(exact))
+    expect(status == 201, f"分割転送で復号後 4 MiB を受理（HTTP {status}）")
+    zonefile = path + "/zonefile"
+    before = call(atlas.admin_port, "GET", zonefile, operator)
+    expect(before[0] == 200, "分割転送で保存したゾーンを取得できる")
+
     # The HTTP parser rejects an oversized Content-Length before reading the body.
     conn = http.client.HTTPConnection("127.0.0.1", atlas.admin_port, timeout=10)
     try:
-        conn.request("PUT", path, headers={"Authorization": f"Bearer {operator}", "Content-Length": str(limit + 1)})
-        expect(conn.getresponse().status == 413, "4 MiB ＋ 1 バイトは拒否")
+        conn.request("PUT", path, headers={"Authorization": f"Bearer {operator}", "Content-Length": str(IMPORT_LIMIT + 1)})
+        with conn.getresponse() as response:
+            expect(response.status == 413 and response.will_close, "Content-Length の 4 MiB ＋ 1 は拒否して接続を閉じる")
     finally:
         conn.close()
+
+    # 拒否を誤って保存に通したとき、保存済みゾーンとの比較で検出できるようにする。
+    changed = zone.replace("www A", "alt A", 1)
+    expect(changed != zone, "拒否試験のゾーンは保存済みの内容と異なる")
+    decoded_prefix = (changed + ";").encode()
+    status = chunked_put(atlas, path, operator, chunk(decoded_prefix.ljust(IMPORT_LIMIT, b"x")) + chunk(b"x"))
+    expect(status == 413, f"分割転送で復号後 4 MiB ＋ 1 バイトは拒否（HTTP {status}）")
+    prefix = chunk(decoded_prefix)
+    small_chunk = chunk(b"x")
+    end = b"0\r\n\r\n"
+    count = (2 * IMPORT_LIMIT - len(prefix) - len(end)) // len(small_chunk) + 1
+    encoded = prefix + small_chunk * count
+    expect(len(encoded) + len(end) > 2 * IMPORT_LIMIT and len(decoded_prefix) + count <= IMPORT_LIMIT,
+           "1 バイトずつの分割は復号後の上限以内で符号化後の上限を超える")
+    status = chunked_put(atlas, path, operator, encoded)
+    expect(status == 413, f"分割転送で符号化後 8 MiB 超は拒否（HTTP {status}）")
+    expect(call(atlas.admin_port, "GET", zonefile, operator) == before, "拒否後も保存済みゾーンは同じ")
     expect(dns_query(atlas.dns_port, "www.size.example.org") == (0, 1), "拒否後も保存済みゾーンに答える")
+    expect(call(atlas.admin_port, "PUT", path, operator, exact.decode())[0] == 200, "Content-Length で 4 MiB のゾーンを置き換えられる")
+
+
+def with_origin(zone, origin):
+    replacement = f"$ORIGIN {origin}.\n"
+    zone = zone.replace("$ORIGIN example.org.\n", replacement)
+    expect(zone.startswith(replacement), f"$ORIGIN を {origin}. に置換")
+    return zone
+
+
+def chunk(data):
+    return f"{len(data):X}\r\n".encode() + data + b"\r\n"
+
+
+def chunked_put(atlas, path, operator, encoded):
+    conn = http.client.HTTPConnection("127.0.0.1", atlas.admin_port, timeout=30)
+    try:
+        conn.request("PUT", path, body=encoded + b"0\r\n\r\n", headers={
+            "Authorization": f"Bearer {operator}",
+            "Transfer-Encoding": "chunked",
+        })
+        with conn.getresponse() as response:
+            response.read()
+            return response.status
+    finally:
+        conn.close()
+
+
+def write_dense_zone(path):
+    base = with_origin(SMOKE_ZONE, "dense.example.org")
+    # SOA、NS、A 2 件に、名前の異なる TXT 9,996 件を足す。
+    txt_count = 9996
+    empty_record_bytes = len('r0000 TXT "" ""\n')
+    payload_bytes = IMPORT_LIMIT - len(base.encode()) - txt_count * empty_record_bytes
+    width, remainder = divmod(payload_bytes, txt_count)
+    records = []
+    for i in range(txt_count):
+        size = width + (i < remainder)
+        records.append(f'r{i:04d} TXT "{"x" * 255}" "{"y" * (size - 255)}"\n')
+    dense = (base + "".join(records)).encode()
+    expect(len(dense) == IMPORT_LIMIT, "密なゾーンの取り込み試験は 4 MiB ちょうど")
+    Path(path).write_bytes(dense)
 
 
 def response_boundaries(atlas, operator, zone):
@@ -200,7 +269,7 @@ def main():
         expect(call(a.admin_port, "GET", "/api/v1/status")[0] == 401, "未認証は 401")
         expect(call(a.admin_port, "GET", "/api/v1/status", token(OP_ID, b"sigil-orchestra"))[0] == 401, "audience 違いは 401")
         expect(call(a.admin_port, "GET", "/api/v1/status", viewer)[0] == 200, "Viewer の照会は 200")
-        zone = "$ORIGIN example.org.\n$TTL 300\n@ 3600 SOA ns1 hostmaster 1 7200 900 1209600 300\n@ NS ns1\nns1 A 192.0.2.53\nwww A 192.0.2.10\n"
+        zone = SMOKE_ZONE
         expect(call(a.admin_port, "PUT", "/api/v1/zones/example.org", viewer, zone)[0] == 403, "Viewer の変更は 403")
         expect(dns_query(a.dns_port, "www.example.org")[0] == 5, "ゾーン作成前は REFUSED")
         expect(call(a.admin_port, "PUT", "/api/v1/zones/example.org", op, zone)[0] == 201, "Operator がゾーンを作れる")
@@ -245,4 +314,7 @@ def main():
     print("ALL OK")
 
 
-main()
+if len(sys.argv) == 3 and sys.argv[1] == "--dense-zone":
+    write_dense_zone(sys.argv[2])
+else:
+    main()

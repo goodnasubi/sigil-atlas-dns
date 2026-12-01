@@ -40,5 +40,6 @@ jobs:
       # scripts/check.sh が、固定先のコミットの検証・ビルド・整形・検査・往復試験・拒否試験・ファジング（評価器とネイティブ）を行う。
       - name: scripts/check.sh
         env:
+          CHECK_NATIVE: "1"
           SIGIL_SRC: ${{ github.workspace }}/sigil-src
         run: scripts/check.sh
