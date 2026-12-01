@@ -141,6 +141,16 @@ struct Connection {
   conn: HttpConn,
 }
 
+// 分割転送の付加分を含む符号化本文にも上限を設ける。
+fn admin_http_limits() -> HttpLimits
+  intent "管理 API の本文と符号化本文の上限を設定する"
+  requires none
+  ensures none
+  effects none
+{
+  return http.default_limits().with_body(max_body()).with_encoded_body(max_body() * 2);
+}
+
 // 管理 API の待ち受けのループ。接続ごとに別のルートで処理する。budget 個の接続を受け付けて戻る（負なら戻らない）。
 pub fn serve_admin(listener: &TcpListener, shared: &SyncShared<Lock<AdminState>>, budget: Int) -> Int
   intent "管理 API の接続を受け付けて処理する"
@@ -156,9 +166,9 @@ pub fn serve_admin(listener: &TcpListener, shared: &SyncShared<Lock<AdminState>>
         Ok(stream) => {
           accepted = accepted + 1;
           slot.start(Connection { shared: shared.clone(), conn: http.conn(stream) }, |data| {
-            http.serve_conn(&data.conn, &http.default_limits().with_body(max_body()), |request| handle_http(data.shared.borrow(), &request, now_ms()));
+            http.serve_conn(&data.conn, &admin_http_limits(), |request| handle_http(data.shared.borrow(), &request, now_ms()));
           }, |data| {
-            http.abort_conn(data.conn, &http.default_limits().with_body(max_body()));
+            http.abort_conn(data.conn, &admin_http_limits());
           });
         }
         Err(e) => {

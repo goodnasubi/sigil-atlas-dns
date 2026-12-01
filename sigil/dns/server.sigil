@@ -120,7 +120,7 @@ pub fn answerable(len: Int, port: Int) -> Bool
 }
 
 // 1 件の問い合わせへの答え。reply が None なら応答しない（破棄）。limit は UDP で使える大きさ、close は応答のあとに接続を閉じるか（TCP）。
-struct Answer {
+pub struct Answer {
   reply: Option<Message>,
   limit: Int,
   close: Bool,
@@ -160,7 +160,7 @@ fn bare_reply(id: Int, qflags: Int, rcode: Int) -> Message
 // 復号できないが ID が読めるものは FORMERR。zone の転送（AXFR・IXFR）は、応答（REFUSED）のあとに接続を閉じる。
 // 記録（ADR 0073 決定 5）: 件数・所要時間・REFUSED の理由・パース失敗の分類を数え、問い合わせログが有効なときだけ DEBUG で 1 行出す。
 // 記録は共有の待ち行列・カウンタを更新するだけで、I/O をしない（問い合わせの処理を止めない）。transport は "udp" か "tcp"。
-fn answer(srv: &Server, data: &Bytes, host: &String, now: Int, transport: &String) -> Answer
+pub fn answer(srv: &Server, data: &Bytes, host: &String, now: Int, transport: &String) -> Answer
   intent "受信したメッセージに答える。破棄・FORMERR・権威応答のどれか"
   requires none
   ensures none
@@ -242,7 +242,7 @@ fn answer(srv: &Server, data: &Bytes, host: &String, now: Int, transport: &Strin
 }
 
 // UDP で送るバイト列（空なら送らない）と、TC を立てて切り詰めたか。大きさに収まらなければ TC。符号化に失敗したら SERVFAIL。
-fn udp_bytes(a: &Answer) -> (Bytes, Bool)
+pub fn udp_bytes(a: &Answer) -> (Bytes, Bool)
   intent "UDP で送る応答のバイト列を作る（TC の有無つき）"
   requires none
   ensures none
@@ -258,7 +258,7 @@ fn udp_bytes(a: &Answer) -> (Bytes, Bool)
 }
 
 // TCP で送るバイト列（空なら送らない）。符号化に失敗したら SERVFAIL。
-fn tcp_bytes(a: &Answer) -> Bytes
+pub fn tcp_bytes(a: &Answer) -> Bytes
   intent "TCP で送る応答のバイト列（長さ前置きなし）を作る"
   requires none
   ensures none
@@ -472,10 +472,19 @@ pub fn tcp_loop(l: &TcpListener, srv: &Server, budget: Int) -> Int
   ensures none
   effects clock, net.server, task
 {
-  return match Capacity.new(srv.tcp_max_conns) {
+  return match connection_capacity(&srv) {
     Some(cap) => accept_loop(&l, &srv, budget, &cap),
     None => 0 - 1,
   };
+}
+
+pub fn connection_capacity(srv: &Server) -> Option<Capacity>
+  intent "TCP の同時接続枠を既定または設定された上限で作る"
+  requires none
+  ensures none
+  effects none
+{
+  return Capacity.new(srv.tcp_max_conns);
 }
 
 fn accept_loop(l: &TcpListener, srv: &Server, budget: Int, cap: &Capacity) -> Int

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # sigil-atlas-dns の検査を 1 本で行う（ローカルと CI で同じ）。
 #   1. SIGIL_COMMIT（Sigil 処理系の固定先）が 40 桁の 16 進数であること。
-#   2. 処理系を固定先のコミットで用意する（SIGIL_BIN があればそれを使う。なければ SIGIL_SRC のチェックアウトを検証してビルドする）。
+#   2. SIGIL_SRC のチェックアウトを検証し、処理系と耐久試験用の評価器を固定先のコミットからビルドする。
 #   3. 整形（sigil fmt --check）・検査（sigil check）。
 #   4. 往復試験・拒否試験・ファジング（評価器）。ネイティブ出力が作れる環境では、ネイティブでも同じ結果になること。
 #   5. ファジングのダイジェストを、独立した Python の再実装でも照合する。
@@ -22,18 +22,17 @@ PIN=$(tr -d '[:space:]' < SIGIL_COMMIT)
 [[ "$PIN" =~ ^[0-9a-f]{40}$ ]] || fail "SIGIL_COMMIT が 40 桁の 16 進数ではない: '$PIN'"
 ok "SIGIL_COMMIT = $PIN"
 
-# 2. 処理系
+# 2. 処理系。耐久試験のハーネスもこの固定先の評価器ライブラリにリンクする。
+SRC=$(realpath "${SIGIL_SRC:-$ROOT/../sigil}")
+[[ -d "$SRC/.git" || -f "$SRC/.git" ]] || fail "SIGIL_SRC ($SRC) に sigil のチェックアウトがない（git clone してから git checkout $PIN）"
+HEAD=$(git -C "$SRC" rev-parse HEAD)
+[[ "$HEAD" == "$PIN" ]] || fail "SIGIL_SRC の HEAD ($HEAD) が SIGIL_COMMIT ($PIN) と違う"
+[[ -z "$(git -C "$SRC" status --porcelain --untracked-files=no)" ]] || fail "SIGIL_SRC に未コミットの変更がある"
+TARGET=$(realpath -m "${CARGO_TARGET_DIR:-$SRC/target}")
+(cd "$SRC" && cargo build --release --locked --quiet --target-dir "$TARGET") || fail "sigil のビルドに失敗した"
+SIGIL="${SIGIL_BIN:-$TARGET/release/sigil}"
 if [[ -n "${SIGIL_BIN:-}" ]]; then
-  SIGIL="$SIGIL_BIN"
-  echo "note: SIGIL_BIN を使う（固定先のコミットでのビルドは検証しない）" >&2
-else
-  SRC="${SIGIL_SRC:-$ROOT/../sigil}"
-  [[ -d "$SRC/.git" || -f "$SRC/.git" ]] || fail "SIGIL_SRC ($SRC) に sigil のチェックアウトがない（git clone してから git checkout $PIN）"
-  HEAD=$(git -C "$SRC" rev-parse HEAD)
-  [[ "$HEAD" == "$PIN" ]] || fail "SIGIL_SRC の HEAD ($HEAD) が SIGIL_COMMIT ($PIN) と違う"
-  [[ -z "$(git -C "$SRC" status --porcelain --untracked-files=no)" ]] || fail "SIGIL_SRC に未コミットの変更がある"
-  (cd "$SRC" && cargo build --release --quiet) || fail "sigil のビルドに失敗した"
-  SIGIL="$SRC/target/release/sigil"
+  echo "note: CLI に SIGIL_BIN を使う。耐久試験の評価器は固定先のビルドを使う" >&2
 fi
 [[ -x "$SIGIL" ]] || fail "sigil の実行ファイルがない: $SIGIL"
 ok "sigil: $SIGIL"
@@ -127,6 +126,36 @@ for t in "${TESTS[@]}"; do
   expect_eq "$label（評価器）" "$(run_eval "$file" "$fn")" "$want"
 done
 
+# 評価器の単調時計を注入する耐久試験。処理系のロックファイルを流用し、ハーネスにも同じ依存を使う。
+HARNESS="$TMP/endurance"
+mkdir "$HARNESS"
+ln -s "$SRC" "$HARNESS/compiler"
+cp tests/endurance.rs "$HARNESS/main.rs"
+cat > "$HARNESS/Cargo.toml" <<'EOF'
+[package]
+name = "atlas-dns-endurance"
+version = "0.0.0"
+edition = "2021"
+
+[[bin]]
+name = "atlas-dns-endurance"
+path = "main.rs"
+
+[dependencies]
+sigil = { path = "compiler" }
+EOF
+cp "$SRC/Cargo.lock" "$HARNESS/Cargo.lock"
+cat >> "$HARNESS/Cargo.lock" <<'EOF'
+
+[[package]]
+name = "atlas-dns-endurance"
+version = "0.0.0"
+dependencies = ["sigil"]
+EOF
+cargo build --manifest-path "$HARNESS/Cargo.toml" --release --locked --quiet --target-dir "$TARGET" || fail "耐久試験のビルド"
+(cd "$SIGIL_ROOT" && timeout 900 "$TARGET/release/atlas-dns-endurance") || fail "単調時計を注入した耐久試験"
+ok "耐久試験（評価器、仮想 10 分）"
+
 # ネイティブ出力（Linux x86-64 で cc がある場合）。評価器と同じ結果になること。
 NATIVE=${CHECK_NATIVE:-auto}
 if [[ "$NATIVE" == "auto" ]]; then
@@ -152,7 +181,7 @@ fi
 if [[ "$NATIVE" == "1" ]] && command -v python3 > /dev/null; then
   (cd "$SIGIL_ROOT" && "$SIGIL" build --root . dns/atlas.sigil main -o "$TMP/atlas-dns" > "$TMP/build.log" 2>&1) || { cat "$TMP/build.log" >&2; fail "atlas-dns のビルド"; }
   python3 tests/e2e_smoke.py "$TMP/atlas-dns" > "$TMP/e2e.log" 2>&1 || { cat "$TMP/e2e.log" >&2; fail "実プロセスの通し試験"; }
-  ok "実プロセスの通し試験（管理 API・DNS・強制終了からの復元）"
+  ok "実プロセスの通し試験（管理 API・DNS・強制終了からの復元・応答サイズ境界）"
 fi
 
 # 5. 独立した再実装（Python）によるダイジェストの照合。
