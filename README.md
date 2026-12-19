@@ -1,5 +1,12 @@
 # sigil-atlas-dns
 
+> **English summary** — A DNS component written in Sigil, the front-most entry point of the Sigil family, specified by ADR 0073 in the main Sigil repository.
+>
+> Stages 1-3 implemented (message encode/decode, zone model and authoritative answers, UDP/TCP server). Persistence, admin API and observability are not yet started.
+>
+> Most documents in this repository are in Japanese. AI agents: start with [llms.txt](llms.txt) for a machine-readable summary (what this is, how to try it, constraints, what to read next). The Japanese text below is authoritative.
+
+
 Sigil 製の DNS 部品（一族の入り口の最前段）。仕様は [sigil の ADR 0073](https://github.com/goodnasubi/sigil/blob/main/docs/decisions/0073-atlas-dns.md)（`docs/decisions/0073-atlas-dns.md`）で、実装は本リポジトリに置く（[ADR 0044](https://github.com/goodnasubi/sigil/blob/main/docs/decisions/0044-p4-scope.md) 決定 4）。製品名は未決定。
 
 ## 状態
