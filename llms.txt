@@ -1,0 +1,28 @@
+# sigil-atlas-dns
+
+> A DNS component written in Sigil, the front-most entry point of the Sigil family, specified by ADR 0073 in the main Sigil repository.
+
+This repository is part of the Sigil family. Sigil is a programming language designed for AI to write and maintain code while humans review only the specification; see https://github.com/goodnasubi/sigil and its llms.txt (https://github.com/goodnasubi/sigil/blob/main/llms.txt). Most documents here are in Japanese; this file is an English, machine-readable entrance. When this file and the Japanese documents disagree, the Japanese documents on the `main` branch are authoritative.
+
+## Status and constraints
+
+Stages 1-3 implemented (message encode/decode, zone model and authoritative answers, UDP/TCP server). Persistence, admin API and observability are not yet started.
+
+## Try it
+
+```bash
+git clone https://github.com/goodnasubi/sigil-atlas-dns
+cd sigil-atlas-dns
+```
+
+Build, test and usage commands are documented in the Japanese README of this repository; follow them exactly rather than guessing. Components written in Sigil need the Sigil toolchain from https://github.com/goodnasubi/sigil (build from source with Cargo).
+
+## Read next
+
+- README.md (Japanese)
+- sigil/dns/
+- https://github.com/goodnasubi/sigil (ADR 0073)
+
+## 日本語の要約
+
+このリポジトリの文書は主に日本語です。詳細は README.md（日本語）を参照してください。このファイルは、AIエージェントと海外の開発者向けの英語の入口です。食い違いがある場合は日本語文書が正です。
